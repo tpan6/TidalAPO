@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 _DLL_NAMES = ("libmpv-2.dll", "mpv-2.dll")
 
@@ -74,3 +76,50 @@ def import_mpv() -> ModuleType:
     if found:
         mpv._tidalapo_dll_dir = str(found)  # type: ignore[attr-defined]
     return mpv
+
+
+#: mpv's built-in Lua scripts (on-screen controller, stats, console, menus...). An audio-only
+#: player needs none of them; disabling them also avoids running LuaJIT at all. Option names
+#: differ between mpv versions, so names unknown to the loaded libmpv are skipped.
+BUILTIN_SCRIPTS_OFF = {
+    "osc": "no",
+    "load-stats-overlay": "no",
+    "load-console": "no",
+    "load-osd-console": "no",
+    "load-auto-profiles": "no",
+    "load-select": "no",
+    "load-commands": "no",
+    "load-context-menu": "no",
+    "load-positioning": "no",
+    "input-media-keys": "no",
+}
+_CREATE_LOCK = threading.Lock()
+
+
+def create_player(mpv_module: Any, **options: Any) -> Any:
+    """``mpv.MPV(**options)`` with the built-in scripts disabled, version-tolerantly.
+
+    python-mpv applies keyword options one by one before ``mpv_initialize`` and raises
+    ``AttributeError`` for an option the loaded libmpv does not know. For the optional
+    names above only, that error is ignored (by wrapping python-mpv 1.0.8's module-level
+    ``_mpv_set_option_string`` for the duration of the constructor).
+    """
+    optional = set(BUILTIN_SCRIPTS_OFF)
+    merged = {k.replace("-", "_"): v for k, v in BUILTIN_SCRIPTS_OFF.items()}
+    merged.update(options)
+    with _CREATE_LOCK:
+        original = mpv_module._mpv_set_option_string
+
+        def tolerant(handle, name, value):
+            try:
+                return original(handle, name, value)
+            except AttributeError:
+                if name.decode("utf-8", "replace") in optional:
+                    return 0
+                raise
+
+        mpv_module._mpv_set_option_string = tolerant
+        try:
+            return mpv_module.MPV(**merged)
+        finally:
+            mpv_module._mpv_set_option_string = original

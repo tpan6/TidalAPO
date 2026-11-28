@@ -41,10 +41,10 @@ def run() -> int:
     results.append(_check("PySide6 import", qt))
 
     def libmpv():
-        from tidalapo.audio.mpv_loader import import_mpv
+        from tidalapo.audio.mpv_loader import create_player, import_mpv
 
         mpv = import_mpv()
-        p = mpv.MPV(ao="null", video=False)
+        p = create_player(mpv, ao="null", video=False, load_scripts=False)
         try:
             return f"{p.mpv_version}, FFmpeg {p.ffmpeg_version}"
         finally:

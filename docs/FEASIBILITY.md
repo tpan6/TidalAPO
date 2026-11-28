@@ -48,6 +48,18 @@ All of these exact strings are present in the pinned Windows `libmpv-2.dll`
   44.1/48/96/192 kHz (ffmpeg binary, impulse response).
 * Output failure → `end-file` error, reported (not skipped).
 
+### Found by CI (GitHub Actions, Linux + Windows Server 2022 runners)
+
+* **Event coalescing race** (Linux runner): mpv coalesces property notifications,
+  so the paused-open → unpause round trip can produce *no* `pause` event, and two
+  consecutive tracks of equal length produce no `duration` event. The engine now
+  records pause changes it makes itself and reads `duration` when the guard passes.
+* **Hidden dependency** (Windows runner): `libmpv-2.dll` hard-imports `vulkan-1.dll`
+  (Vulkan loader; normally installed by GPU drivers). Without it Windows refuses to
+  load libmpv. The pinned, signed Khronos/LunarG loader is now fetched with SHA-256
+  verification and bundled next to `libmpv-2.dll`; CI fails instead of skipping when
+  libmpv cannot be loaded.
+
 ### Still to verify on your hardware
 
 Real WASAPI exclusive negotiation per rate with your DAC, device busy,
