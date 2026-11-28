@@ -102,6 +102,22 @@ class StreamInfo:
     bit_depth: int | None = None
     quality_label: str | None = None
     origin: str = "local"   # "local" | "tidal"
+    #: Track length according to the service (used to detect 30 s previews).
+    expected_duration: float | None = None
+    #: e.g. "BTS (direct FLAC)" or "MPEG-DASH (FLAC in fMP4)".
+    delivery: str | None = None
+
+    def describe(self) -> str:
+        parts = []
+        if self.codec:
+            parts.append(self.codec)
+        if self.bit_depth and self.sample_rate:
+            parts.append(f"{self.bit_depth}-bit / {self.sample_rate / 1000:g} kHz")
+        elif self.sample_rate:
+            parts.append(f"{self.sample_rate / 1000:g} kHz")
+        if self.quality_label:
+            parts.append(self.quality_label)
+        return " ".join(parts) or "-"
 
 
 @dataclass(frozen=True)
