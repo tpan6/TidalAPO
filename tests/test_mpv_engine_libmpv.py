@@ -1,0 +1,202 @@
+"""REAL libmpv integration tests of MpvEngine on a non-Windows host.
+
+These use mpv's ``null`` audio output (accepts any rate) - they verify the
+engine logic, mpv property semantics, rate following, the paused-open guard
+and in-situ EQ coefficient recalculation. They do NOT exercise WASAPI or any
+DAC: exclusive mode can only be confirmed on Windows hardware (see
+docs/HARDWARE_CHECKLIST.md).
+
+A device that rejects the source rate is *simulated* by forcing mpv's
+``audio-samplerate`` option: that produces the same audio-params !=
+audio-out-params condition that WASAPI's silent rate fallback produces.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from tidalapo.audio.engine import (
+    DeviceState,
+    ExclusiveState,
+    OutputSettings,
+    PlaybackItem,
+    RateVerdict,
+)
+from tidalapo.eq import parse_apo_text
+from tidalapo.tools.signals import write_tone_wav
+
+try:
+    from tidalapo.audio.mpv_engine import MpvEngine
+    from tidalapo.audio.mpv_loader import import_mpv
+
+    import_mpv()
+    HAVE_MPV = True
+except Exception:  # pragma: no cover - environment dependent
+    HAVE_MPV = False
+
+pytestmark = pytest.mark.skipif(not HAVE_MPV, reason="libmpv not available")
+
+RATES = (44100, 48000, 96000, 192000)
+PK6 = parse_apo_text("Preamp: 0 dB\nFilter: ON PK Fc 1000 Hz Gain 6 dB Q 1.41\n", "pk6").preset
+
+
+class Recorder:
+    def __init__(self):
+        self.statuses = []
+        self.ended = []
+        self.devices = []
+        self.cv = threading.Condition()
+
+    def on_status(self, s):
+        with self.cv:
+            self.statuses.append(s)
+            self.cv.notify_all()
+
+    def on_track_ended(self, reason, error):
+        with self.cv:
+            self.ended.append((reason, error))
+            self.cv.notify_all()
+
+    def on_devices(self, d):
+        self.devices = d
+
+    def wait_ended(self, reason, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        with self.cv:
+            while not any(r == reason for r, _ in self.ended):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise AssertionError(f"no end-file {reason!r}; got {self.ended}")
+                self.cv.wait(left)
+            return next(e for e in self.ended if e[0] == reason)
+
+    def wait(self, pred, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        with self.cv:
+            while True:
+                if self.statuses and pred(self.statuses[-1]):
+                    return self.statuses[-1]
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise AssertionError(f"timeout; last status: {self.statuses[-1] if self.statuses else None}")
+                self.cv.wait(left)
+
+
+@pytest.fixture(scope="module")
+def tones(tmp_path_factory):
+    d = tmp_path_factory.mktemp("tones")
+    return {r: write_tone_wav(d / f"t{r}.wav", r, seconds=2.5, freq=1000.0, dbfs=-20.0) for r in RATES}
+
+
+def make_engine(rec, **settings_kw):
+    extra = settings_kw.pop("extra", None)
+    s = OutputSettings(ao=settings_kw.pop("ao", "null"), **settings_kw)
+    return MpvEngine(s, rec, extra_options=extra)
+
+
+def test_rate_follows_each_track_with_eq_and_coefficients_recalculated(tones):
+    rec = Recorder()
+    eng = make_engine(rec)
+    try:
+        eng.set_eq(PK6, True)
+        peaks = {}
+        for rate in (44100, 96000, 48000, 192000, 44100):
+            eng.load(PlaybackItem(str(tones[rate]), f"tone {rate}"))
+            st = rec.wait(lambda s: s.rate is RateVerdict.MATCHED and s.source.samplerate == rate and not s.paused)
+            assert st.output.samplerate == rate
+            assert st.eq_enabled and st.eq_processing_rate == rate
+            assert st.exclusive is ExclusiveState.UNCONFIRMED  # null output: no WASAPI evidence
+            st = rec.wait(lambda s: s.post_eq_peak_dbfs is not None and s.position and s.position > 0.6)
+            peaks[rate] = st.post_eq_peak_dbfs
+        # -20 dBFS tone at the PK centre frequency +6 dB -> -14 dBFS at every rate.
+        # Stale 44.1 kHz coefficients at 192 kHz would give only ~+1.5 dB.
+        for rate, peak in peaks.items():
+            assert abs(peak - (-14.0)) < 0.05, (rate, peak)
+    finally:
+        eng.shutdown()
+
+
+def test_guard_blocks_mismatched_output_rate_before_playback(tones):
+    rec = Recorder()
+    eng = make_engine(rec, extra={"audio_samplerate": 48000})  # simulated device: 48 kHz only
+    try:
+        eng.load(PlaybackItem(str(tones[96000]), "96k on a 48k-only device"))
+        st = rec.wait(lambda s: s.rate is RateVerdict.BLOCKED or (s.error and "negotiated" in s.error))
+        assert st.source.samplerate == 96000 and st.output.samplerate == 48000
+        assert "Resampling is disabled" in st.error
+        assert st.paused
+        assert not st.loaded
+        assert rec.wait_ended("stop") == ("stop", None)
+        # Matching rate on the same simulated device plays normally.
+        eng.load(PlaybackItem(str(tones[48000]), "48k"))
+        rec.wait(lambda s: s.rate is RateVerdict.MATCHED and not s.paused)
+    finally:
+        eng.shutdown()
+
+
+def test_explicit_resampling_fallback_is_labelled(tones):
+    rec = Recorder()
+    eng = make_engine(rec, allow_resampling=True, extra={"audio_samplerate": 48000})
+    try:
+        eng.load(PlaybackItem(str(tones[44100]), "44.1k resampled"))
+        st = rec.wait(lambda s: s.rate is RateVerdict.RESAMPLED and not s.paused)
+        assert st.source.samplerate == 44100 and st.output.samplerate == 48000
+        assert "RESAMPLED" in st.processing_summary
+        assert "bit-perfect" not in st.processing_summary.lower().replace("bit-exactness", "")
+    finally:
+        eng.shutdown()
+
+
+def test_seek_pause_volume_and_eq_bypass(tones):
+    rec = Recorder()
+    eng = make_engine(rec, exclusive=False)
+    try:
+        eng.load(PlaybackItem(str(tones[96000]), "seek test"), start=1.0)
+        st = rec.wait(lambda s: s.rate is RateVerdict.MATCHED and not s.paused)
+        assert st.exclusive is ExclusiveState.NOT_REQUESTED
+        rec.wait(lambda s: s.position is not None and s.position >= 1.0)
+        eng.pause()
+        rec.wait(lambda s: s.paused)
+        eng.seek(0.2)
+        rec.wait(lambda s: s.position is not None and s.position < 0.6)
+        eng.set_volume(50)
+        rec.wait(lambda s: s.volume == 50)
+        assert "software volume" in rec.statuses[-1].processing_summary
+        eng.set_eq(PK6, True)
+        rec.wait(lambda s: s.eq_enabled)
+        eng.set_eq(PK6, False)
+        st = rec.wait(lambda s: not s.eq_enabled)
+        assert st.eq_processing_rate is None
+        eng.play()
+        rec.wait(lambda s: not s.paused)
+        rec.wait_ended("eof", timeout=10)
+    finally:
+        eng.shutdown()
+
+
+def test_output_open_failure_is_reported_not_skipped(tones):
+    rec = Recorder()
+    eng = make_engine(rec, ao="alsa", device="alsa/tidalapo-no-such-device")
+    try:
+        eng.load(PlaybackItem(str(tones[44100]), "no device"))
+        reason, error = rec.wait_ended("error")
+        assert error and "not connected" in error
+        st = rec.wait(lambda s: not s.loaded)
+        assert st.device_state is DeviceState.MISSING
+    finally:
+        eng.shutdown()
+
+
+def test_missing_file_reports_error(tmp_path):
+    rec = Recorder()
+    eng = make_engine(rec)
+    try:
+        eng.load(PlaybackItem(str(tmp_path / "missing.flac"), "missing"))
+        rec.wait_ended("error")
+        assert rec.wait(lambda s: not s.loaded and s.error)
+    finally:
+        eng.shutdown()

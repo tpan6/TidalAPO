@@ -1,0 +1,620 @@
+"""libmpv implementation of :class:`PlaybackEngine`.
+
+Key behaviours (all verified against mpv's source and with libmpv tests):
+
+* WASAPI exclusive output on a user-selected device (``ao=wasapi``,
+  ``audio-device=wasapi/{GUID}``, ``audio-exclusive=yes``).
+* ``audio-samplerate`` stays 0 (follow the decoded rate) and
+  ``gapless-audio=no`` so the device is closed/reopened for every track; with
+  ``gapless-audio=yes`` mpv keeps the *first* track's rate for the playlist.
+* Every track is opened **paused**. mpv initialises the audio output while
+  paused, so the negotiated format (``audio-out-params``) can be compared with
+  the decoded format (``audio-params``) before a single sample is played.
+  mpv's WASAPI exclusive code silently picks another supported rate and
+  resamples when the device rejects the source rate; the guard turns that into
+  a hard stop unless the user enabled the labelled resampling fallback.
+* Exclusive mode is reported as *confirmed* only when mpv's WASAPI output logs
+  ``Accepted as ... (exclusive)``.
+* The EQ is an ``af`` lavfi graph (native, 64-bit float). libavfilter recomputes
+  the coefficients whenever mpv reconfigures the graph for a new rate.
+* All mpv commands run on one worker thread; the UI thread never blocks.
+"""
+
+from __future__ import annotations
+
+import collections
+import logging
+import math
+import queue
+import threading
+import time
+from dataclasses import replace
+from typing import Any, Callable
+
+from tidalapo.eq.lavfi import EQ_LABEL, build_mpv_af
+from tidalapo.eq.model import EqPreset
+from tidalapo.logsafe import redact
+
+from .engine import (
+    AudioDevice,
+    AudioFormat,
+    DeviceState,
+    EngineListener,
+    EngineStatus,
+    ExclusiveState,
+    OutputSettings,
+    PlaybackEngine,
+    PlaybackItem,
+    RateVerdict,
+)
+from .mpv_loader import import_mpv
+from .rate_guard import WasapiNegotiation, blocked_message, classify_log, evaluate_rate, parse_wasapi_accepted
+
+log = logging.getLogger(__name__)
+mpv_log = logging.getLogger("tidalapo.mpv")
+
+GUARD_TIMEOUT_S = 30.0
+EXCLUSIVE_EVIDENCE_GRACE_S = 1.0
+TICK_S = 0.1
+PEAK_POLL_S = 0.25
+STATUS_MIN_INTERVAL_S = 0.2
+_STOP = object()
+
+_END_ERRORS = {
+    "audio output initialization failed": "The audio output could not be opened.",
+    "unrecognized file format": "The file/stream format was not recognised.",
+    "loading failed": "The file or stream could not be opened.",
+    "no audio or video data played": "No audio could be decoded from this file/stream.",
+}
+
+
+def _peak_from_metadata(md: Any) -> float | None:
+    if not isinstance(md, dict):
+        return None
+    raw = md.get("lavfi.astats.Overall.Peak_level")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+class MpvEngine(PlaybackEngine):
+    def __init__(
+        self,
+        settings: OutputSettings,
+        listener: EngineListener,
+        *,
+        volume: float = 100.0,
+        extra_options: dict[str, Any] | None = None,
+        mpv_module: Any = None,
+    ) -> None:
+        self._mpv = mpv_module or import_mpv()
+        self._listener = listener
+        self._lock = threading.RLock()
+        self._settings = settings
+        self._extra = dict(extra_options or {})
+        self._status = EngineStatus(
+            requested=settings,
+            volume=float(volume),
+            exclusive=ExclusiveState.REQUESTED if settings.exclusive else ExclusiveState.NOT_REQUESTED,
+        )
+        self._eq_preset: EqPreset | None = None
+        self._eq_enabled = False
+        self._item: PlaybackItem | None = None
+        self._retired: list[Callable[[], None]] = []
+        self._entry_id: int | None = None
+        self._awaiting_start = False
+        self._guard_pending = False
+        self._guard_started = 0.0
+        self._output_seen_at: float | None = None
+        self._autoplay = True
+        self._pending_seek: float | None = None
+        self._negotiation: WasapiNegotiation | None = None
+        self._negotiation_trace: collections.deque[str] = collections.deque(maxlen=60)
+        self._log_tail: collections.deque[str] = collections.deque(maxlen=300)
+        self._devices: list[AudioDevice] = []
+        self._devices_known = False
+        self._seen_selected = False
+        self._last_emit = 0.0
+        self._last_peak_poll = 0.0
+        self._dirty = False
+        self._closed = False
+        self._cmds: queue.Queue[Any] = queue.Queue()
+        self._player = self._create_player(settings, volume)
+        # Read once synchronously: makes device presence known before the first load
+        # (mpv also enables hotplug notification on the first read of this property).
+        try:
+            self._on_device_list("audio-device-list", self._player.audio_device_list)
+        except Exception:
+            log.debug("initial device list read failed", exc_info=True)
+        self._worker = threading.Thread(target=self._run, name="tidalapo-engine", daemon=True)
+        self._worker.start()
+
+    # ------------------------------------------------------------------ setup
+    def _create_player(self, s: OutputSettings, volume: float) -> Any:
+        opts: dict[str, Any] = dict(
+            ao=s.ao,
+            audio_device=s.device,
+            audio_exclusive=s.exclusive,
+            gapless_audio=s.gapless,
+            audio_samplerate=0,          # follow the decoded rate - never force a rate
+            audio_channels="stereo",
+            audio_pitch_correction=False,
+            replaygain="no",
+            volume_max=100,              # never boost above unity (would clip)
+            volume=float(volume),
+            video=False,
+            ytdl=False,
+            idle=True,
+            load_scripts=False,
+            input_default_bindings=False,
+            audio_fallback_to_null=False,  # never silently switch to a null/other output
+            cache="auto",
+            network_timeout=30,
+            pause=True,
+        )
+        opts.update(self._extra)
+        player = self._mpv.MPV(log_handler=self._on_log, loglevel="v", **opts)
+        for name in ("audio-params", "audio-out-params", "current-ao", "pause", "duration", "volume"):
+            player.observe_property(name, self._on_property)
+        player.observe_property("time-pos", self._on_time_pos)
+        player.observe_property("audio-device-list", self._on_device_list)
+        player.register_event_callback(self._on_event)
+        return player
+
+    # ------------------------------------------------------------- public API
+    def load(self, item: PlaybackItem, start: float = 0.0, autoplay: bool = True) -> None:
+        self._submit(lambda: self._do_load(item, start, autoplay))
+
+    def reload(self, autoplay: bool = True) -> None:
+        """Reopen the current item at the current position (device retry/reconnect)."""
+        def run() -> None:
+            with self._lock:
+                item, pos = self._item, self._status.position or 0.0
+            if item is not None:
+                self._do_load(item, pos, autoplay)
+        self._submit(run)
+
+    def play(self) -> None:
+        def run() -> None:
+            with self._lock:
+                needs_reload = self._status.needs_reload
+                item, pos = self._item, self._status.position or 0.0
+                guarded = self._guard_pending
+            if needs_reload and item is not None:
+                self._do_load(item, pos, True)
+            elif guarded:
+                with self._lock:
+                    self._autoplay = True  # unpause once verified
+            else:
+                self._player.pause = False
+        self._submit(run)
+
+    def pause(self) -> None:
+        def run() -> None:
+            with self._lock:
+                self._autoplay = False
+            self._player.pause = True
+        self._submit(run)
+
+    def stop(self) -> None:
+        def run() -> None:
+            with self._lock:
+                self._guard_pending = False
+                item, self._item = self._item, None
+                self._status = replace(self._status, loaded=False, paused=True, position=None, duration=None,
+                                       source=AudioFormat(), output=AudioFormat(), rate=RateVerdict.PENDING,
+                                       needs_reload=False, post_eq_peak_dbfs=None)
+            self._player.command("stop")
+            if item and item.cleanup:
+                self._retired.append(item.cleanup)
+            self._run_retired()
+            self._mark_dirty(force=True)
+        self._submit(run)
+
+    def seek(self, seconds: float) -> None:
+        def run() -> None:
+            if self._status.loaded:
+                self._player.command("seek", f"{max(0.0, seconds):.3f}", "absolute+exact")
+        self._submit(run)
+
+    def set_volume(self, volume: float) -> None:
+        v = min(100.0, max(0.0, float(volume)))
+        self._submit(lambda: setattr(self._player, "volume", v))
+
+    def set_eq(self, preset: EqPreset | None, enabled: bool) -> None:
+        def run() -> None:
+            af = build_mpv_af(preset) if (enabled and preset is not None) else ""
+            try:
+                self._player.af = af
+            except Exception as exc:  # invalid graph etc.
+                self._set_error(f"Could not apply the EQ: {redact(exc)}")
+                return
+            with self._lock:
+                self._eq_preset, self._eq_enabled = preset, bool(af)
+                self._status = replace(
+                    self._status,
+                    eq_enabled=bool(af),
+                    eq_name=preset.name if preset else None,
+                    eq_processing_rate=self._status.source.samplerate if af else None,
+                    post_eq_peak_dbfs=None,
+                )
+            self._mark_dirty(force=True)
+        self._submit(run)
+
+    def apply_output_settings(self, settings: OutputSettings) -> None:
+        """Store new *requested* settings. They apply when the output is next opened;
+        a loaded track is flagged ``needs_reload`` so the controller can reopen it."""
+        def run() -> None:
+            p = self._player
+            p["audio-exclusive"] = settings.exclusive
+            p["gapless-audio"] = settings.gapless
+            if settings.device != self._settings.device:
+                p["audio-device"] = settings.device
+            with self._lock:
+                self._settings = settings
+                self._status = replace(self._status, requested=settings,
+                                       needs_reload=self._status.loaded or self._status.needs_reload)
+            self._mark_dirty(force=True)
+        self._submit(run)
+
+    def devices(self) -> list[AudioDevice]:
+        with self._lock:
+            return list(self._devices)
+
+    def status(self) -> EngineStatus:
+        with self._lock:
+            return self._status
+
+    def diagnostics(self) -> str:
+        with self._lock:
+            lines = ["== WASAPI format negotiation (mpv ao/wasapi) =="]
+            lines += list(self._negotiation_trace) or ["(none yet)"]
+            lines += ["", "== recent mpv log (redacted) =="]
+            lines += list(self._log_tail)
+        return "\n".join(lines)
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._cmds.put(_STOP)
+        self._worker.join(timeout=3)
+        try:
+            self._player.command("stop")
+        except Exception:
+            pass
+        try:
+            self._player.terminate()
+        except Exception:
+            log.debug("mpv terminate failed", exc_info=True)
+        if self._item and self._item.cleanup:
+            self._retired.append(self._item.cleanup)
+        self._run_retired()
+
+    # --------------------------------------------------------------- worker
+    def _submit(self, fn: Callable[[], None]) -> None:
+        if not self._closed:
+            self._cmds.put(fn)
+
+    def _run(self) -> None:
+        while True:
+            try:
+                fn = self._cmds.get(timeout=TICK_S)
+            except queue.Empty:
+                fn = None
+            if fn is _STOP:
+                return
+            try:
+                if fn is not None:
+                    fn()
+                self._tick()
+            except Exception as exc:
+                if self._closed:
+                    return
+                log.error("engine action failed: %s", redact(exc), exc_info=True)
+                self._set_error(f"Playback engine error: {redact(exc)}")
+
+    def _tick(self) -> None:
+        if self._guard_pending:
+            self._check_guard()
+        now = time.monotonic()
+        if self._eq_enabled and self._status.loaded and now - self._last_peak_poll >= PEAK_POLL_S:
+            self._last_peak_poll = now
+            try:
+                peak = _peak_from_metadata(getattr(self._player, f"af-metadata/{EQ_LABEL}"))
+            except Exception:
+                peak = None
+            if peak is not None:
+                with self._lock:
+                    self._status = replace(self._status, post_eq_peak_dbfs=peak)
+                self._dirty = True
+        if self._dirty:
+            self._mark_dirty()
+
+    def _do_load(self, item: PlaybackItem, start: float, autoplay: bool) -> None:
+        with self._lock:
+            old = self._item
+            self._item = item
+            self._autoplay = autoplay
+            self._pending_seek = start if start and start > 0.25 else None
+            self._guard_pending = True
+            self._guard_started = time.monotonic()
+            self._output_seen_at = None
+            self._negotiation = None
+            self._awaiting_start = True
+            excl = ExclusiveState.REQUESTED if self._settings.exclusive else ExclusiveState.NOT_REQUESTED
+            dev_state, dev_error = DeviceState.OK, None
+            if self._device_presence() is False:
+                dev_state, dev_error = self._absent_state()
+            self._status = replace(
+                self._status,
+                source=AudioFormat(), output=AudioFormat(), stream_info=item.stream_info,
+                current_ao=None, exclusive=excl, negotiation=None, rate=RateVerdict.PENDING,
+                device_state=dev_state, post_eq_peak_dbfs=None, eq_processing_rate=None,
+                loaded=True, paused=True, position=start or 0.0, duration=None,
+                title=item.title, error=dev_error, needs_reload=False,
+            )
+            if old is not None and old is not item and old.cleanup:
+                self._retired.append(old.cleanup)
+        self._player.pause = True
+        self._player.command("loadfile", item.url, "replace")
+        self._mark_dirty(force=True)
+
+    def _device_presence(self) -> bool | None:
+        """True/False if the device list is known, None otherwise."""
+        selected = self._settings.device
+        if selected == "auto":
+            return True
+        if not self._devices_known:
+            return None
+        return any(d.name == selected for d in self._devices)
+
+    def _absent_state(self) -> tuple[DeviceState, str]:
+        if self._seen_selected:
+            return DeviceState.LOST, "The selected audio device was disconnected. Playback paused."
+        return DeviceState.MISSING, ("The selected audio device is not connected. Connect it or choose "
+                                     "another device.")
+
+    def _exclusive_state(self, current_ao: str | None) -> ExclusiveState:
+        if not self._settings.exclusive:
+            return ExclusiveState.NOT_REQUESTED
+        if not current_ao:
+            return ExclusiveState.REQUESTED
+        if current_ao == "wasapi":
+            neg = self._negotiation
+            if neg is None:
+                return ExclusiveState.REQUESTED
+            return ExclusiveState.CONFIRMED if neg.exclusive else ExclusiveState.SHARED
+        return ExclusiveState.UNCONFIRMED
+
+    def _check_guard(self) -> None:
+        p = self._player
+        try:
+            src = AudioFormat.from_mpv(p.audio_params)
+            out = AudioFormat.from_mpv(p.audio_out_params)
+            ao = p.current_ao
+        except Exception:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._status = replace(self._status, source=src, output=out, current_ao=ao,
+                                   eq_processing_rate=src.samplerate if self._eq_enabled else None)
+        if not out.known:
+            if now - self._guard_started > GUARD_TIMEOUT_S:
+                self._guard_pending = False
+                self._block("The audio output did not open within 30 seconds.", stop=True)
+            return
+        verdict = evaluate_rate(src.samplerate, out.samplerate, self._settings.allow_resampling)
+        if verdict is RateVerdict.PENDING:
+            return
+        excl = self._exclusive_state(ao)
+        if excl is ExclusiveState.REQUESTED:
+            if self._output_seen_at is None:
+                self._output_seen_at = now
+            if now - self._output_seen_at < EXCLUSIVE_EVIDENCE_GRACE_S:
+                return
+            excl = ExclusiveState.UNCONFIRMED
+        with self._lock:
+            self._guard_pending = False
+            neg = self._negotiation
+            self._status = replace(self._status, rate=verdict, exclusive=excl,
+                                   negotiation=neg.text if neg else None)
+            autoplay = self._autoplay
+        if excl is ExclusiveState.SHARED:
+            self._block("Exclusive mode was requested but WASAPI opened the device in shared mode; "
+                        "playback was stopped.", stop=True)
+            return
+        if verdict is RateVerdict.BLOCKED:
+            self._block(blocked_message(src.samplerate or 0, out.samplerate or 0), stop=True)
+            return
+        if self._pending_seek is not None:
+            p.command("seek", f"{self._pending_seek:.3f}", "absolute+exact")
+            self._pending_seek = None
+        if autoplay:
+            p.pause = False
+        self._mark_dirty(force=True)
+
+    def _block(self, message: str, stop: bool) -> None:
+        log.warning("%s", message)
+        with self._lock:
+            self._status = replace(self._status, error=message, paused=True, loaded=not stop and self._status.loaded)
+        if stop:
+            self._player.command("stop")
+        self._mark_dirty(force=True)
+
+    def _set_error(self, message: str) -> None:
+        with self._lock:
+            self._status = replace(self._status, error=message)
+        self._mark_dirty(force=True)
+
+    def _run_retired(self) -> None:
+        jobs, self._retired = self._retired, []
+        for job in jobs:
+            try:
+                job()
+            except Exception:
+                log.debug("cleanup failed", exc_info=True)
+
+    def _mark_dirty(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_emit < STATUS_MIN_INTERVAL_S:
+            self._dirty = True
+            return
+        self._dirty = False
+        self._last_emit = now
+        with self._lock:
+            snapshot = self._status
+        try:
+            self._listener.on_status(snapshot)
+        except Exception:
+            log.debug("status listener failed", exc_info=True)
+
+    # ------------------------------------------------------- mpv callbacks
+    def _on_property(self, name: str, value: Any) -> None:
+        if self._closed:
+            return
+        with self._lock:
+            st = self._status
+            if name == "pause":
+                st = replace(st, paused=bool(value))
+            elif name == "duration":
+                st = replace(st, duration=float(value) if value else None)
+            elif name == "volume":
+                st = replace(st, volume=float(value) if value is not None else st.volume)
+            elif name == "current-ao":
+                st = replace(st, current_ao=value or None)
+            elif name in ("audio-params", "audio-out-params"):
+                fmt = AudioFormat.from_mpv(value)
+                st = replace(st, source=fmt) if name == "audio-params" else replace(st, output=fmt)
+                if (name == "audio-out-params" and fmt.known and not self._guard_pending
+                        and st.loaded and st.rate is not RateVerdict.PENDING
+                        and fmt.samplerate != self._status.output.samplerate):
+                    # Output was reopened mid-track (device reconnect, EQ/format change):
+                    # verify again before trusting it.
+                    self._guard_pending = True
+                    self._guard_started = time.monotonic()
+                    self._output_seen_at = None
+                    self._autoplay = not st.paused
+            self._status = st
+        self._dirty = True
+
+    def _on_time_pos(self, _name: str, value: Any) -> None:
+        if self._closed or value is None:
+            return
+        with self._lock:
+            self._status = replace(self._status, position=float(value))
+        self._dirty = True
+
+    def _on_device_list(self, _name: str, value: Any) -> None:
+        if self._closed:
+            return
+        devices = []
+        for entry in value or []:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not name:
+                continue
+            if self._settings.ao == "wasapi" and not (name == "auto" or name.startswith("wasapi/")):
+                continue
+            devices.append(AudioDevice(name=name, description=entry.get("description") or name))
+        with self._lock:
+            self._devices = devices
+            self._devices_known = True
+            present = bool(self._device_presence())
+            if present and self._settings.device != "auto":
+                self._seen_selected = True
+            st = self._status
+            if not present and st.device_state not in (DeviceState.LOST, DeviceState.MISSING):
+                state, message = self._absent_state()
+                st = replace(st, device_state=state, needs_reload=st.loaded and state is DeviceState.LOST,
+                             error=message)
+                lost = st.loaded
+            else:
+                lost = False
+                if present and st.device_state in (DeviceState.LOST, DeviceState.MISSING):
+                    st = replace(st, device_state=DeviceState.OK, needs_reload=st.loaded,
+                                 error="Device reconnected. Press Play to resume." if st.loaded else None)
+            self._status = st
+        if lost:
+            self._submit(lambda: setattr(self._player, "pause", True))
+        try:
+            self._listener.on_devices(devices)
+        except Exception:
+            log.debug("device listener failed", exc_info=True)
+        self._mark_dirty(force=True)
+
+    def _on_event(self, event: Any) -> None:
+        if self._closed:
+            return
+        try:
+            data = event.as_dict(decoder=self._mpv.lazy_decoder)
+        except Exception:
+            return
+        kind = data.get("event")
+        if kind == "start-file":
+            with self._lock:
+                self._entry_id = data.get("playlist_entry_id")
+                self._awaiting_start = False
+            self._submit(self._run_retired)
+        elif kind == "end-file":
+            self._on_end_file(data)
+
+    def _on_end_file(self, data: dict) -> None:
+        entry = data.get("playlist_entry_id")
+        with self._lock:
+            if self._awaiting_start or (self._entry_id is not None and entry != self._entry_id):
+                return  # the previous file being replaced
+            reason = str(data.get("reason") or "")
+            raw_err = data.get("file_error")
+            error = None
+            st = self._status
+            if reason == "error":
+                base = _END_ERRORS.get(str(raw_err), f"Playback failed: {raw_err}")
+                error = st.error if st.error else base
+                if st.device_state is not DeviceState.OK and st.error:
+                    error = st.error
+            self._guard_pending = False
+            self._status = replace(st, loaded=False, paused=True, error=error or st.error,
+                                   needs_reload=False if reason == "eof" else st.needs_reload,
+                                   exclusive=ExclusiveState.FAILED if reason == "error" and st.current_ao is None
+                                   and self._settings.exclusive else st.exclusive)
+        self._mark_dirty(force=True)
+        try:
+            self._listener.on_track_ended(reason, error)
+        except Exception:
+            log.debug("end listener failed", exc_info=True)
+
+    def _on_log(self, level: str, prefix: str, text: str) -> None:
+        if self._closed:
+            return
+        text = text.rstrip("\n")
+        if prefix == "ao/wasapi":
+            neg = parse_wasapi_accepted(text)
+            if neg is not None:
+                with self._lock:
+                    self._negotiation = neg
+                    self._negotiation_trace.append(text)
+            elif "(exclusive) ->" in text or "Trying" in text:
+                with self._lock:
+                    self._negotiation_trace.append(text)
+        if level in ("fatal", "error", "warn"):
+            cls = classify_log(prefix, text)
+            if cls is not None:
+                state, message = cls
+                with self._lock:
+                    cur = self._status
+                    keep = bool(cur.error) and (
+                        cur.rate is RateVerdict.BLOCKED
+                        # a specific diagnosis beats the generic "could not be opened"
+                        or (state is DeviceState.FAILED and cur.device_state not in (DeviceState.OK, DeviceState.FAILED))
+                    )
+                    if not keep:
+                        self._status = replace(cur, device_state=state, error=message)
+                self._dirty = True
+            mpv_log.log(logging.ERROR if level in ("fatal", "error") else logging.WARNING, "%s: %s", prefix, text)
+        elif level == "info":
+            mpv_log.debug("%s: %s", prefix, text)
+        if level != "debug" and level != "trace":
+            self._log_tail.append(redact(f"[{level}] {prefix}: {text}"))
