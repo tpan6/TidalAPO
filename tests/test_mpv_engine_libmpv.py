@@ -179,14 +179,22 @@ def test_seek_pause_volume_and_eq_bypass(tones):
 
 
 def test_output_open_failure_is_reported_not_skipped(tones):
+    """A selected device that does not exist: reported as MISSING with an end-file error
+    (Linux: ALSA output; Windows CI: the real WASAPI output with a bogus endpoint)."""
+    import sys
+
     rec = Recorder()
-    eng = make_engine(rec, ao="alsa", device="alsa/tidalapo-no-such-device")
+    if sys.platform == "win32":
+        eng = make_engine(rec, ao="wasapi", device="wasapi/{00000000-0000-0000-0000-00000000dead}")
+    else:
+        eng = make_engine(rec, ao="alsa", device="alsa/tidalapo-no-such-device")
     try:
         eng.load(PlaybackItem(str(tones[44100]), "no device"))
         reason, error = rec.wait_ended("error")
-        assert error and "not connected" in error
+        assert error
         st = rec.wait(lambda s: not s.loaded)
         assert st.device_state is DeviceState.MISSING
+        assert st.rate is RateVerdict.PENDING
     finally:
         eng.shutdown()
 

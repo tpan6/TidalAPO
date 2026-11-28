@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import re
+import sys
 from pathlib import Path
 
 _URL = re.compile(r"(?i)\b(https?|wss?)://([^/\s'\"<>]+)([^\s'\"<>]*)")
@@ -54,7 +55,9 @@ def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> Non
     root = logging.getLogger()
     root.setLevel(level)
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:  # windowed (frozen) apps have no console
+        handlers.append(logging.StreamHandler())
     if log_dir is not None:
         handlers.append(logging.handlers.RotatingFileHandler(
             log_dir / "tidalapo.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"))

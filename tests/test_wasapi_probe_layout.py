@@ -47,3 +47,17 @@ def test_hresult_names():
 def test_probe_refuses_on_non_windows():
     with pytest.raises(RuntimeError):
         wp.probe_devices()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only: real COM calls")
+def test_probe_runs_on_windows():
+    """REAL (Windows) - exercises the ctypes COM vtable calls. CI runners usually have no
+    audio endpoints, so an empty list is acceptable; a DAC shows up on a real machine."""
+    try:
+        devices = wp.probe_devices()
+    except OSError as exc:
+        pytest.skip(f"no Windows audio stack available here: {exc}")
+    assert isinstance(devices, list)
+    for d in devices:
+        assert d.mpv_name.startswith("wasapi/")
+        assert set(d.exclusive_formats) == set(wp.PROBE_RATES)

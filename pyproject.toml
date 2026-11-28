@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tidalapo"
+version = "0.1.0"
+description = "Windows music player: WASAPI-exclusive output that follows each track's sample rate, with an in-player Equalizer APO compatible parametric EQ"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "GPL-3.0-or-later" }
+dependencies = [
+    "mpv==1.0.8",
+    "PySide6-Essentials==6.11.3",
+    "tidalapi==0.8.11",
+    "keyring==25.7.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "numpy==2.5.4"]
+
+[project.scripts]
+tidalapo-cli = "tidalapo.cli:main"
+
+[project.gui-scripts]
+tidalapo = "tidalapo.app:main"
+
+[tool.setuptools.packages.find]
+include = ["tidalapo*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

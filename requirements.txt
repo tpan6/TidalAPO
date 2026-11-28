@@ -1,0 +1,34 @@
+# Runtime dependencies - all versions pinned (Python 3.12+).
+# Native dependency (not on PyPI): libmpv-2.dll, fetched + SHA-256 verified by packaging/fetch_libmpv.py
+
+# libmpv binding (jaseg/python-mpv), GPLv2+/LGPLv2.1+
+mpv==1.0.8
+# Qt UI (only the Essentials wheel is needed: QtCore/QtGui/QtWidgets), LGPLv3
+PySide6-Essentials==6.11.3
+shiboken6==6.11.3
+# UNOFFICIAL TIDAL API client (EbbLabs/python-tidal), LGPLv3
+tidalapi==0.8.11
+isodate==0.7.2
+mpegdash==0.4.1
+pyaes==1.6.1
+python-dateutil==2.9.0.post0
+six==1.17.0
+ratelimit==2.2.1
+requests==2.34.2
+certifi==2026.10.23
+charset-normalizer==3.5.2
+idna==3.20
+urllib3==2.8.0
+typing-extensions==4.16.0
+# OS credential store (Windows Credential Manager via WinVaultKeyring), MIT
+keyring==25.7.0
+jaraco.classes==3.4.0
+jaraco.functools==4.6.0
+jaraco.context==6.1.2
+more-itertools==11.2.1
+pywin32-ctypes==0.2.3 ; sys_platform == "win32"
+SecretStorage==3.5.0 ; sys_platform == "linux"
+jeepney==0.9.0 ; sys_platform == "linux"
+cryptography==50.0.2 ; sys_platform == "linux"
+cffi==2.1.1 ; sys_platform == "linux" and platform_python_implementation != "PyPy"
+pycparser==3.12 ; sys_platform == "linux" and platform_python_implementation != "PyPy"
