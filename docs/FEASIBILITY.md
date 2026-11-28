@@ -59,6 +59,15 @@ All of these exact strings are present in the pinned Windows `libmpv-2.dll`
   load libmpv. The pinned, signed Khronos/LunarG loader is now fetched with SHA-256
   verification and bundled next to `libmpv-2.dll`; CI fails instead of skipping when
   libmpv cannot be loaded.
+* **LuaJIT + faulthandler** (Windows runner): mpv's default built-in Lua scripts raise
+  handled SEH exceptions that pytest's faulthandler turned into a crash. The player
+  now disables all built-in scripts (it needs none).
+
+Result after these fixes (CI run 3): Linux 131 passed; Windows 111 passed / 20 skipped
+(only the ffmpeg-binary DSP tests, which run on Linux); PyInstaller build OK; frozen
+`TidalAPO-cli self-test` on Windows: libmpv v0.41.0-1374 loads, EQ measured −14.00 dBFS
+at 44.1 and 96 kHz through libmpv, `WinVaultKeyring` credential backend, WASAPI COM
+probe runs (the runner has 0 audio endpoints).
 
 ### Still to verify on your hardware
 
