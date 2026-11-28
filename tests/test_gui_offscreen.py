@@ -39,6 +39,8 @@ try:
 
     import_mpv()
 except Exception:  # pragma: no cover
+    if os.environ.get("TIDALAPO_REQUIRE_LIBMPV"):
+        raise  # CI: a missing/unloadable libmpv must fail, not silently skip
     pytest.skip("libmpv not available", allow_module_level=True)
 
 from tidalapo.ui.controller import Controller  # noqa: E402

@@ -189,14 +189,14 @@ class MpvEngine(PlaybackEngine):
                 with self._lock:
                     self._autoplay = True  # unpause once verified
             else:
-                self._player.pause = False
+                self._set_paused(False)
         self._submit(run)
 
     def pause(self) -> None:
         def run() -> None:
             with self._lock:
                 self._autoplay = False
-            self._player.pause = True
+            self._set_paused(True)
         self._submit(run)
 
     def stop(self) -> None:
@@ -359,7 +359,7 @@ class MpvEngine(PlaybackEngine):
             )
             if old is not None and old is not item and old.cleanup:
                 self._retired.append(old.cleanup)
-        self._player.pause = True
+        self._player.pause = True  # status.paused already set above
         self._player.command("loadfile", item.url, "replace")
         self._mark_dirty(force=True)
 
@@ -430,11 +430,27 @@ class MpvEngine(PlaybackEngine):
         if verdict is RateVerdict.BLOCKED:
             self._block(blocked_message(src.samplerate or 0, out.samplerate or 0), stop=True)
             return
+        try:  # equal durations on consecutive tracks produce no 'duration' change event
+            duration = p.duration
+        except Exception:
+            duration = None
+        if duration:
+            with self._lock:
+                self._status = replace(self._status, duration=float(duration))
         if self._pending_seek is not None:
             p.command("seek", f"{self._pending_seek:.3f}", "absolute+exact")
             self._pending_seek = None
         if autoplay:
-            p.pause = False
+            self._set_paused(False)
+        else:
+            self._mark_dirty(force=True)
+
+    def _set_paused(self, paused: bool) -> None:
+        """Change pause state AND record it: mpv coalesces property notifications, so a
+        quick True->False round trip may produce no 'pause' event at all."""
+        self._player.pause = paused
+        with self._lock:
+            self._status = replace(self._status, paused=paused)
         self._mark_dirty(force=True)
 
     def _block(self, message: str, stop: bool) -> None:
@@ -538,7 +554,7 @@ class MpvEngine(PlaybackEngine):
                                  error="Device reconnected. Press Play to resume." if st.loaded else None)
             self._status = st
         if lost:
-            self._submit(lambda: setattr(self._player, "pause", True))
+            self._submit(lambda: self._set_paused(True))
         try:
             self._listener.on_devices(devices)
         except Exception:
