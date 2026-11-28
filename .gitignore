@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+# Build output
+build/
+dist/
+*.spec.bak
+# Downloaded native dependency (fetched by packaging/fetch_libmpv.py)
+libmpv/
+# Local probe output / generated test tones
+probe-output/
+*.wav
+# Never commit tokens or local settings
+*.session.json
+.env
