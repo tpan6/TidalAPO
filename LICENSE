@@ -1,0 +1,23 @@
+TidalAPO - Copyright (C) 2026 TidalAPO contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details:
+https://www.gnu.org/licenses/gpl-3.0.html
+
+GPL-3.0-or-later was chosen because the bundled libmpv build (shinchiro
+mpv-winbuild-cmake) is GPL-licensed. Third-party components keep their own
+licenses: python-mpv (GPLv2+/LGPLv2.1+), PySide6/Qt (LGPLv3), tidalapi (LGPLv3),
+keyring (MIT), requests (Apache-2.0), mpv/FFmpeg (GPL builds).
+
+Filter formulas in tidalapo/eq/biquad.py are a transcription of Equalizer APO's
+BiQuad.cpp (Copyright (C) 2013 Jonas Thedering, GPLv2-or-later), which in turn
+follows Robert Bristow-Johnson's "Audio EQ Cookbook".
+
+TIDAL is a trademark of its owner. This project is not affiliated with or
+endorsed by TIDAL; its TIDAL integration is unofficial.

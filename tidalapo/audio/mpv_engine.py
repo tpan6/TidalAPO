@@ -577,6 +577,8 @@ class MpvEngine(PlaybackEngine):
                     error = st.error
             self._guard_pending = False
             self._status = replace(st, loaded=False, paused=True, error=error or st.error,
+                                   rate=st.rate if st.rate is RateVerdict.BLOCKED else RateVerdict.PENDING,
+                                   eq_processing_rate=None, post_eq_peak_dbfs=None,
                                    needs_reload=False if reason == "eof" else st.needs_reload,
                                    exclusive=ExclusiveState.FAILED if reason == "error" and st.current_ao is None
                                    and self._settings.exclusive else st.exclusive)
