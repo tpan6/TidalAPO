@@ -219,3 +219,20 @@ def test_missing_file_reports_error(tmp_path):
         assert rec.wait(lambda s: not s.loaded and s.error)
     finally:
         eng.shutdown()
+
+
+def test_create_player_disables_builtin_scripts_and_still_rejects_typos():
+    from tidalapo.audio.mpv_loader import create_player
+
+    mpv = import_mpv()
+    lines = []
+    p = create_player(mpv, log_handler=lambda lvl, comp, msg: lines.append((comp, msg)), loglevel="debug",
+                      ao="null", load_scripts=False, ytdl=False)
+    try:
+        time.sleep(0.5)
+        assert p["load-stats-overlay"] is False
+        assert not [m for c, m in lines if ".lua" in m], "no built-in Lua script may be loaded"
+    finally:
+        p.terminate()
+    with pytest.raises(AttributeError):
+        create_player(mpv, ao="null", tidalapo_no_such_option="1")
