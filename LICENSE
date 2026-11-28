@@ -13,7 +13,8 @@ https://www.gnu.org/licenses/gpl-3.0.html
 GPL-3.0-or-later was chosen because the bundled libmpv build (shinchiro
 mpv-winbuild-cmake) is GPL-licensed. Third-party components keep their own
 licenses: python-mpv (GPLv2+/LGPLv2.1+), PySide6/Qt (LGPLv3), tidalapi (LGPLv3),
-keyring (MIT), requests (Apache-2.0), mpv/FFmpeg (GPL builds).
+keyring (MIT), requests (Apache-2.0), mpv/FFmpeg (GPL builds), Vulkan loader
+(Khronos/LunarG, MIT/Apache-2.0; its license text ships as VulkanRT-License.txt).
 
 Filter formulas in tidalapo/eq/biquad.py are a transcription of Equalizer APO's
 BiQuad.cpp (Copyright (C) 2013 Jonas Thedering, GPLv2-or-later), which in turn

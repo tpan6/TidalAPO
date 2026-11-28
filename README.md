@@ -50,9 +50,10 @@ py -3.12 -m venv .venv
 ```
 
 `fetch_libmpv.py` downloads the pinned free libmpv build
-(`mpv-dev-x86_64-20261101-git-48fca90e8c.7z` from the shinchiro builds on SourceForge),
-verifies archive and DLL SHA-256 and places `libmpv-2.dll` in `libmpv\`. It needs
-`tar.exe` (built into Windows 10/11) or 7-Zip.
+(`mpv-dev-x86_64-20261101-git-48fca90e8c.7z`, shinchiro builds on SourceForge: mpv v0.41.0-1374,
+FFmpeg N-128264) plus the Khronos/LunarG Vulkan loader 1.4.357.0 that `libmpv-2.dll` links against
+(present on PCs with a GPU driver, missing on VMs/CI), verifies every archive and DLL against pinned
+SHA-256 values and places them in `libmpv\`. It needs `tar.exe` (built into Windows 10/11) or 7-Zip.
 
 ## Portable build
 

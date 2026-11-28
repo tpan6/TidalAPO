@@ -47,7 +47,7 @@ from .engine import (
     PlaybackItem,
     RateVerdict,
 )
-from .mpv_loader import import_mpv
+from .mpv_loader import create_player, import_mpv
 from .rate_guard import WasapiNegotiation, blocked_message, classify_log, evaluate_rate, parse_wasapi_accepted
 
 log = logging.getLogger(__name__)
@@ -156,7 +156,7 @@ class MpvEngine(PlaybackEngine):
             pause=True,
         )
         opts.update(self._extra)
-        player = self._mpv.MPV(log_handler=self._on_log, loglevel="v", **opts)
+        player = create_player(self._mpv, log_handler=self._on_log, loglevel="v", **opts)
         for name in ("audio-params", "audio-out-params", "current-ao", "pause", "duration", "volume"):
             player.observe_property(name, self._on_property)
         player.observe_property("time-pos", self._on_time_pos)

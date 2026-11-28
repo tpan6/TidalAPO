@@ -72,12 +72,12 @@ def verify_full_length(item: PlaybackItem, expected: float | None, timeout: floa
     ``keep-open=yes`` makes mpv stop *at* the end instead of unloading the file, so
     the final position and the decoded format can be read reliably afterwards.
     """
-    from tidalapo.audio.mpv_loader import import_mpv
+    from tidalapo.audio.mpv_loader import create_player, import_mpv
 
     mpv = import_mpv()
     ended: list[dict] = []
-    p = mpv.MPV(ao="null", ao_null_untimed=True, video=False, ytdl=False, keep_open="yes", idle=True,
-                load_scripts=False, input_default_bindings=False, cache="yes")
+    p = create_player(mpv, ao="null", ao_null_untimed=True, video=False, ytdl=False, keep_open="yes", idle=True,
+                      load_scripts=False, input_default_bindings=False, cache="yes")
     p.register_event_callback(lambda ev: ended.append(ev.as_dict(decoder=mpv.lazy_decoder))
                               if ev.as_dict(decoder=mpv.lazy_decoder).get("event") == "end-file" else None)
     started = time.monotonic()
