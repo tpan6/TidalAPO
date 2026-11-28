@@ -12,6 +12,9 @@ import wave
 from pathlib import Path
 
 DEFAULT_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
+#: Tone pitch per rate (different pitches make rate changes audible).
+TONE_PITCHES = {44100: 440.0, 48000: 494.0, 88200: 554.0, 96000: 587.0, 176400: 659.0, 192000: 698.0}
+TONE_DBFS = -12.0
 
 
 def write_tone_wav(path: str | Path, rate: int, seconds: float = 5.0, freq: float = 1000.0,
@@ -51,10 +54,10 @@ def write_rate_set(directory: str | Path, rates=DEFAULT_RATES, seconds: float = 
     """One tone per rate; the pitch differs per rate so rate changes are audible."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    pitches = {44100: 440.0, 48000: 494.0, 88200: 554.0, 96000: 587.0, 176400: 659.0, 192000: 698.0}
     out = []
     for r in rates:
-        out.append(write_tone_wav(directory / f"tone_{r}Hz_24bit.wav", r, seconds, pitches.get(r, 1000.0)))
+        out.append(write_tone_wav(directory / f"tone_{r}Hz_24bit.wav", r, seconds,
+                                  TONE_PITCHES.get(r, 1000.0), dbfs=TONE_DBFS))
     return out
 
 
