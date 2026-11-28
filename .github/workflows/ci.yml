@@ -12,6 +12,7 @@ jobs:
   linux-tests:
     # Unit + mocked tests, real libmpv (null output) and real ffmpeg DSP verification.
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,6 +32,7 @@ jobs:
     # Windows software path: real libmpv-2.dll, real WASAPI COM probe, PyInstaller build,
     # frozen self-test. GitHub runners have no DAC - hardware tests stay manual.
     runs-on: windows-2022
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

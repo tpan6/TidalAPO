@@ -18,11 +18,11 @@ Your Equalizer APO installation and Windows settings are never modified.
 |---|---|
 | EQ import (Preamp, PK/PEQ/Modal, LS/LSC/HS/HSC incl. 6/12/x dB slopes, LP/HP/BP/NO/AP) | **Done.** Semantics transcribed from Equalizer APO's source; anything else (GraphicEQ, Convolution, Include, Copy/Channel routing, Delay, If/Eval, IIR...) is rejected with line numbers. Not full APO compatibility. |
 | EQ DSP | **Done.** Native libavfilter biquads in 64-bit float inside libmpv; verified to match APO's formulas within ~1e-10 dB at 44.1/48/96/192 kHz; coefficients recomputed per track rate (verified inside libmpv). |
-| Per-track rate switching + guard | **Done, verified with libmpv on Linux (null output).** Device reopened per track (`gapless-audio=no`); negotiated output rate checked against the decoded rate *before* playback starts; mismatch → stop, or explicit "RESAMPLED" fallback if you enable it. |
+| Per-track rate switching + guard | **Done; verified with real libmpv (null output) on Linux and in Windows CI** (mpv 0.41 build). Device reopened per track (`gapless-audio=no`); negotiated output rate checked against the decoded rate *before* playback starts; mismatch → stop, or explicit "RESAMPLED" fallback if you enable it. |
 | WASAPI exclusive on a real DAC | **Implemented, NOT hardware-tested** (built on Linux). Run `docs/HARDWARE_CHECKLIST.md` part A. |
 | TIDAL login / search / album / playlist / streaming | **Implemented and tested with mocks only.** Live access could not be verified: this build environment's network policy blocks TIDAL hosts, and login needs your browser. Run checklist part B. |
 | GUI (PySide6) | **Done** (queue, transport, seek, volume, DAC selection, requested vs confirmed output, source vs output rate, EQ panel with bypass/preamp/headroom/clip readout, TIDAL login/search). Tested offscreen with libmpv. |
-| Portable Windows build | **Scripted** (PyInstaller + pinned, hash-verified libmpv). The spec was smoke-built on Linux; the Windows build runs in CI (`.github/workflows/ci.yml`). |
+| Portable Windows build | **Done.** PyInstaller + pinned, hash-verified libmpv and Vulkan loader. Built on a GitHub Windows Server 2022 runner where the frozen `TidalAPO-cli self-test` passes (libmpv loads, EQ + rate following through libmpv, Credential Manager backend, WASAPI COM probe); downloadable as the `TidalAPO-portable-win64` CI artifact. |
 | DSD | Not supported (stereo PCM only). |
 
 Details: [docs/FEASIBILITY.md](docs/FEASIBILITY.md) · [docs/TESTING.md](docs/TESTING.md) ·
@@ -106,7 +106,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-130 tests pass on Linux (plus 1 Windows-only COM test): unit, mocked TIDAL, real ffmpeg DSP verification, real libmpv engine tests, offscreen GUI.
+131 tests pass on Linux (plus 1 Windows-only COM test); the same suite runs on Windows in CI: unit, mocked TIDAL, real ffmpeg DSP verification, real libmpv engine tests, offscreen GUI.
 See [docs/TESTING.md](docs/TESTING.md) for which are mocked, which are real integration tests, and which
 hardware tests are still pending.
 
