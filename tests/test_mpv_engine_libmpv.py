@@ -13,6 +13,7 @@ audio-out-params condition that WASAPI's silent rate fallback produces.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -36,6 +37,8 @@ try:
     import_mpv()
     HAVE_MPV = True
 except Exception:  # pragma: no cover - environment dependent
+    if os.environ.get("TIDALAPO_REQUIRE_LIBMPV"):
+        raise  # CI: a missing/unloadable libmpv must fail, not silently skip
     HAVE_MPV = False
 
 pytestmark = pytest.mark.skipif(not HAVE_MPV, reason="libmpv not available")
@@ -49,6 +52,7 @@ class Recorder:
         self.statuses = []
         self.ended = []
         self.devices = []
+        self._seen = 0
         self.cv = threading.Condition()
 
     def on_status(self, s):
@@ -75,11 +79,14 @@ class Recorder:
             return next(e for e in self.ended if e[0] == reason)
 
     def wait(self, pred, timeout=8.0):
+        """Return the first status (since the previous match) satisfying pred."""
         deadline = time.monotonic() + timeout
         with self.cv:
             while True:
-                if self.statuses and pred(self.statuses[-1]):
-                    return self.statuses[-1]
+                for i in range(self._seen, len(self.statuses)):
+                    if pred(self.statuses[i]):
+                        self._seen = i + 1
+                        return self.statuses[i]
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise AssertionError(f"timeout; last status: {self.statuses[-1] if self.statuses else None}")
@@ -110,7 +117,11 @@ def test_rate_follows_each_track_with_eq_and_coefficients_recalculated(tones):
             assert st.output.samplerate == rate
             assert st.eq_enabled and st.eq_processing_rate == rate
             assert st.exclusive is ExclusiveState.UNCONFIRMED  # null output: no WASAPI evidence
-            st = rec.wait(lambda s: s.post_eq_peak_dbfs is not None and s.position and s.position > 0.6)
+            # 'not paused' while the position advances: guards against relying on coalesced
+            # mpv 'pause' events (a quick True->False round trip can produce no event).
+            st = rec.wait(lambda s: s.post_eq_peak_dbfs is not None and s.position and s.position > 0.6
+                          and not s.paused and s.loaded)
+            assert st.duration and abs(st.duration - 2.5) < 0.05
             peaks[rate] = st.post_eq_peak_dbfs
         # -20 dBFS tone at the PK centre frequency +6 dB -> -14 dBFS at every rate.
         # Stale 44.1 kHz coefficients at 192 kHz would give only ~+1.5 dB.
