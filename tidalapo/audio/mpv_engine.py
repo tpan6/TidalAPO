@@ -428,7 +428,7 @@ class MpvEngine(PlaybackEngine):
                         "playback was stopped.", stop=True)
             return
         if verdict is RateVerdict.BLOCKED:
-            self._block(blocked_message(src.samplerate or 0, out.samplerate or 0), stop=True)
+            self._block(blocked_message(src.samplerate or 0, out.samplerate or 0, self._settings.exclusive), stop=True)
             return
         try:  # equal durations on consecutive tracks produce no 'duration' change event
             duration = p.duration

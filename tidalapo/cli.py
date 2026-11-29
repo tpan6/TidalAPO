@@ -48,11 +48,15 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "import-check":
         from tidalapo.eq import ApoImportError, analyse, build_mpv_af, parse_apo_file
 
-        if not rest:
-            print("usage: import-check PRESET.txt")
-            return 2
+        usage = "usage: import-check PRESET.txt\n\nValidate an Equalizer APO preset and print the lavfi graph + headroom."
+        if not rest or rest[0] in ("-h", "--help"):
+            print(usage)
+            return 0 if rest else 2
         try:
             result = parse_apo_file(rest[0])
+        except OSError as exc:
+            print(f"Cannot read {rest[0]}: {exc.strerror or exc}")
+            return 1
         except ApoImportError as exc:
             print(exc)
             for w in exc.warnings:

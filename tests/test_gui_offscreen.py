@@ -191,3 +191,39 @@ def test_blocked_rate_is_visible(app, tmp_path):
     finally:
         w.close()
         pump(app, 0.3)
+
+
+def test_banner_follows_the_engine_error(app, tmp_path):
+    """A banner that mirrors an engine error disappears once that error clears (it used to stay forever)."""
+    tones = write_rate_set(tmp_path, rates=(96000, 48000), seconds=2.0)
+    w, c, _ = make_window(app, tmp_path, {}, extra={"audio_samplerate": 48000})
+    try:
+        c.add_local_paths([str(tones[0])], play_now=True)
+        assert pump(app, 8, lambda: c.last_status.rate is RateVerdict.BLOCKED and w.banner.isVisible())
+        c.add_local_paths([str(tones[1])], play_now=True)  # 48 kHz: plays MATCHED
+        assert pump(app, 8, lambda: c.last_status.rate is RateVerdict.MATCHED)
+        assert pump(app, 2, lambda: not w.banner.isVisible())
+
+        c.message.emit("warning", "about this track")  # one-off messages stay while the same track plays
+        assert pump(app, 1, lambda: w.banner.isVisible())
+        pump(app, 0.5)
+        assert w.banner.isVisible() and "about this track" in w.banner.text()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_lossy_tidal_stream_is_flagged(app, tmp_path):
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=2.0)[0]}
+    w, c, prov = make_window(app, tmp_path, files)
+    prov.resolve = lambda track: PlaybackItem(str(files[44100]), track.display, StreamInfo(
+        codec="MP4A", sample_rate=44100, bit_depth=16, quality_label="HIGH", origin="tidal", expected_duration=2.0))
+    try:
+        c.settings.tidal_quality = "LOSSLESS"
+        c.add_tracks([TrackRef("tidal", "0", "Song", "A", "B", 2.0, "LOSSLESS")], play_now=True)
+        assert pump(app, 8, lambda: w.banner.isVisible() and "lossy" in w.banner.text())
+        assert "PKCE" in w.banner.text()
+        assert "(lossy)" in w.output_panel.lbl_stream.text()
+    finally:
+        w.close()
+        pump(app, 0.3)

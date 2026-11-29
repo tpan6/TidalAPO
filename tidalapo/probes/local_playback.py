@@ -42,6 +42,18 @@ Filter 3: ON HSC Fc 10000 Hz Gain -2.0 dB Q 0.70
 """
 
 
+def load_settled(status, title: str) -> bool:
+    """True once the engine has decided about the file *title*: a rate verdict, or a failure.
+
+    The title check matters: after a blocked track the engine's last status still
+    carries that track's error with ``loaded=False``, which would otherwise look
+    like an immediate failure of the next file.
+    """
+    if status.title != title:
+        return False
+    return status.rate is not RateVerdict.PENDING or bool(status.error and not status.loaded)
+
+
 class Waiter:
     def __init__(self):
         self.cv = threading.Condition()
@@ -162,8 +174,10 @@ def main() -> int:
             eng.set_eq(preset, True)
         for f in files:
             w.ended.clear()
+            with w.cv:
+                w.status = None  # never judge this file by the previous file's (e.g. blocked) status
             eng.load(PlaybackItem(str(f), f.name))
-            st = w.wait(lambda s: s.rate is not RateVerdict.PENDING or (s.error and not s.loaded), timeout=15)
+            st = w.wait(lambda s, title=f.name: load_settled(s, title), timeout=15)
             if st is None:
                 st = eng.status()
             if st.rate in (RateVerdict.MATCHED, RateVerdict.RESAMPLED):

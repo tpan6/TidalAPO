@@ -42,10 +42,11 @@ class TokenStore(Protocol):
 
 
 class MemoryTokenStore:
-    """Fallback when no OS store exists. Nothing survives a restart."""
+    """Fallback when no OS store exists (or saving was not requested). Nothing survives a restart."""
 
-    def __init__(self) -> None:
+    def __init__(self, reason: str = "no secure OS credential store available") -> None:
         self._data: dict[str, Any] | None = None
+        self._reason = reason
 
     def load(self) -> dict[str, Any] | None:
         return dict(self._data) if self._data else None
@@ -61,7 +62,7 @@ class MemoryTokenStore:
         return False
 
     def describe(self) -> str:
-        return "memory only (no secure OS credential store available)"
+        return f"memory only ({self._reason})"
 
 
 class KeyringTokenStore:

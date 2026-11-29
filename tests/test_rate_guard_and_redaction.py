@@ -5,8 +5,18 @@ from __future__ import annotations
 import logging
 
 from tidalapo.audio.engine import AudioFormat, DeviceState, EngineStatus, OutputSettings, RateVerdict
-from tidalapo.audio.rate_guard import classify_log, evaluate_rate, parse_wasapi_accepted
+from tidalapo.audio.rate_guard import blocked_message, classify_log, evaluate_rate, parse_wasapi_accepted
 from tidalapo.logsafe import RedactingFilter, redact
+
+
+def test_blocked_message_names_the_right_fix():
+    excl = blocked_message(176400, 192000)
+    assert "negotiated 192 kHz for a 176.4 kHz track" in excl and "in exclusive mode" in excl
+    shared = blocked_message(44100, 48000, exclusive=False)
+    assert "Shared mode" in shared and "mixes this device at 48 kHz" in shared
+    assert "Turn on 'WASAPI exclusive mode'" in shared and "supports 44.1 kHz" not in shared
+    for msg in (excl, shared):  # the GUI/engine tests rely on this phrase
+        assert "Resampling is disabled" in msg
 
 
 def test_evaluate_rate():

@@ -59,6 +59,7 @@ class Controller(QObject):
         self._worker = Worker(self._dispatch)
         self._load_gen = 0
         self._preview_warned: set[str] = set()
+        self._lossy_warned: set[str] = set()
         self.last_status: EngineStatus | None = None
         self.devices: list[AudioDevice] = []
         self.engine = engine_factory(self)
@@ -87,6 +88,15 @@ class Controller(QObject):
             self._preview_warned.add(st.title)
             self.message.emit("warning", f"TIDAL served only a {st.duration:.0f} s preview of a "
                                          f"{info.expected_duration:.0f} s track (subscription/region/session?).")
+        requested = getattr(self.tidal, "quality", None)
+        if not isinstance(requested, str):
+            requested = self.settings.tidal_quality
+        if (info and info.origin == "tidal" and info.lossy and st.loaded and st.title
+                and requested in ("LOSSLESS", "HI_RES_LOSSLESS") and st.title not in self._lossy_warned):
+            self._lossy_warned.add(st.title)
+            self.message.emit("warning", f"TIDAL delivered a lossy stream ({info.describe()}) although {requested} "
+                                         "was requested. Device-code logins have been observed to get AAC only - "
+                                         "use 'Log in for Hi-Res (PKCE)' for FLAC.")
         self.statusChanged.emit(st)
 
     def _handle_end(self, args: tuple[str, str | None]) -> None:

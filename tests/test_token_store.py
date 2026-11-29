@@ -4,7 +4,19 @@ from __future__ import annotations
 
 import pytest
 
-from tidalapo.auth.token_store import CHUNK_CHARS, SERVICE, KeyringTokenStore, TokenStoreUnavailable
+from tidalapo.auth.token_store import (
+    CHUNK_CHARS,
+    SERVICE,
+    KeyringTokenStore,
+    MemoryTokenStore,
+    TokenStoreUnavailable,
+)
+
+
+def test_memory_store_describes_why_it_is_memory_only():
+    assert MemoryTokenStore().describe() == "memory only (no secure OS credential store available)"
+    assert MemoryTokenStore(reason="not saved").describe() == "memory only (not saved)"
+    assert MemoryTokenStore(reason="not saved").persistent is False
 
 
 class SecureBackend:

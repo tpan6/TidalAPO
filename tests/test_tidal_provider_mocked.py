@@ -197,6 +197,26 @@ def test_search_maps_results():
     assert res.albums[0].title == "LP" and res.playlists[0].id == "uuid-1"
 
 
+def test_track_lookup_by_id_has_length_and_quality():
+    prov, *_ = logged_in_provider()
+    assert prov.track("1") == TrackRef("tidal", "1", "Song (Remaster)", "Artist", "Album", 182.0, "LOSSLESS")
+
+
+def test_device_code_summary_points_to_pkce():
+    prov, *_ = logged_in_provider()
+    summary = prov.account_summary()
+    assert "device-code" in summary and "AAC" in summary and "PKCE" in summary
+
+
+def test_lossy_aac_stream_is_labelled_lossy():
+    sess = FakeSession()
+    sess.tracks[1] = FakeTrack(stream=FakeStream(manifest=FakeManifest("bts", codecs="MP4A"), quality="HIGH"))
+    prov, *_ = logged_in_provider(session=sess)
+    info = prov.resolve(TrackRef("tidal", "1", "Song")).stream_info
+    assert info.lossy
+    assert info.describe() == "MP4A 44.1 kHz HIGH (lossy)"  # no PCM bit depth for AAC
+
+
 def test_resolve_bts_direct_flac():
     prov, *_ = logged_in_provider()
     item = prov.resolve(TrackRef("tidal", "1", "Song"))
