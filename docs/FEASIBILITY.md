@@ -80,7 +80,7 @@ part A (`TidalAPO-cli probe-local ...`).
 | Route | Result |
 |---|---|
 | Official TIDAL developer platform / SDKs | Player SDKs (web/Android/iOS) use CENC-encrypted fMP4 with Widevine/FairPlay, no desktop/exclusive output. Not usable for a WASAPI-exclusive EQ player without DRM circumvention → **not used**. `developer.tidal.com` itself could not be read (host blocked here). |
-| tidalapi 0.8.11 (unofficial) | Device-code login (≤16/44.1 per tidalapi docs) and PKCE login (Hi-Res); `playbackinfopostpaywall` → BTS (direct FLAC) or MPEG-DASH (FLAC in fMP4) manifests. **Chosen**, isolated behind `StreamingProvider`, clearly labelled unofficial. |
+| tidalapi 0.8.11 (unofficial) | Device-code login (≤16/44.1 per tidalapi docs; observed to receive lossy AAC only) and PKCE login (FLAC incl. Hi-Res); `playbackinfopostpaywall` → BTS (direct FLAC) or MPEG-DASH (FLAC in fMP4) manifests. **Chosen**, isolated behind `StreamingProvider`, clearly labelled unofficial. |
 
 Verified here: API surface against the pinned tidalapi source; provider logic
 with mocks; mpv playback of a FLAC-in-fMP4 DASH MPD with absolute HTTP segment

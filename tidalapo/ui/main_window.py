@@ -101,7 +101,8 @@ class MainWindow(QMainWindow):
         # --- TIDAL bar
         self.account = QLabel("TIDAL: not logged in")
         self.login_btn = QPushButton("Log in (browser)")
-        self.login_btn.setToolTip("Device-code login in your browser. Per tidalapi this gives up to 16-bit/44.1 kHz.")
+        self.login_btn.setToolTip("Device-code login in your browser. Such sessions have been observed to receive "
+                                  "lossy AAC only - use 'Log in for Hi-Res (PKCE)' for FLAC and Hi-Res.")
         self.pkce_btn = QPushButton("Log in for Hi-Res (PKCE)")
         self.pkce_btn.setToolTip("Browser login; you paste the redirect address back. Needed for 24-bit streams.")
         self.logout_btn = QPushButton("Log out")
@@ -212,6 +213,8 @@ class MainWindow(QMainWindow):
         self.banner = QLabel()
         self.banner.setWordWrap(True)
         self.banner.setVisible(False)
+        self._banner_source: str | None = None   # "status" | "message" | None
+        self._banner_title: str | None = None    # track playing when a message banner appeared
         self.banner.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.output_panel = OutputPanel(controller.ao)
         self.eq_panel = EqPanel()
@@ -343,7 +346,13 @@ class MainWindow(QMainWindow):
             self.seek_slider.setValue(int(max(0.0, min(1.0, frac)) * 1000))
             self.seek_slider.blockSignals(False)
         if st.error:
-            self._show_banner(st.error, error=True)
+            if self._banner_source != "status" or self.banner.text() != st.error:
+                self._show_banner(st.error, error=True, source="status")
+        elif self._banner_source == "status":
+            self._hide_banner()  # the engine cleared its error (retry, reconnect, next track...)
+        elif (self._banner_source == "message" and st.loaded and not st.paused
+              and st.title and st.title != self._banner_title):
+            self._hide_banner()  # a message about an earlier track is stale once another one plays
 
     def _seek_released(self) -> None:
         self._seeking = False
@@ -351,11 +360,22 @@ class MainWindow(QMainWindow):
         if st and st.duration:
             self.c.seek(self.seek_slider.value() / 1000.0 * st.duration)
 
-    def _show_banner(self, text: str, error: bool) -> None:
+    def _show_banner(self, text: str, error: bool, source: str = "message") -> None:
+        """*source* "status": mirrors the engine's error and disappears when that error clears.
+        "message": a one-off message; it stays until replaced or until a different track plays."""
+        st = self.c.last_status
+        self._banner_source = source
+        self._banner_title = st.title if st else None
         self.banner.setText(text)
         self.banner.setStyleSheet("background:#ffebe9;color:#82071e;padding:6px;" if error
                                   else "background:#fff8c5;color:#4d2d00;padding:6px;")
         self.banner.setVisible(True)
+
+    def _hide_banner(self) -> None:
+        self._banner_source = None
+        self._banner_title = None
+        self.banner.clear()
+        self.banner.setVisible(False)
 
     def _on_message(self, level: str, text: str) -> None:
         self.statusBar().showMessage(text, 15000)

@@ -36,10 +36,10 @@ the library.
 
 ## Login (browser only, never your password)
 
-| Flow | How | Max quality (per tidalapi's own docstring) |
+| Flow | How | Max quality |
 |---|---|---|
-| Device code (`Session.login_oauth`) | App shows a `link.tidal.com/XXXXX` URL + code; you approve in the browser | lossless 16-bit/44.1 kHz ("PKCE ... is the only way how to get access to HiRes") |
-| PKCE (`pkce_login_url` / `pkce_get_auth_token` / `process_auth_token`) | You log in at `login.tidal.com`, land on an "Oops" page, paste that page's address (contains a one-time code) into the app | HI_RES_LOSSLESS, FLAC up to 24-bit/192 kHz |
+| Device code (`Session.login_oauth`) | App shows a `link.tidal.com/XXXXX` URL + code; you approve in the browser | tidalapi's docstring says lossless 16-bit/44.1 kHz ("PKCE ... is the only way how to get access to HiRes"), but **in a real test (2026-11-28, US account) TIDAL answered a LOSSLESS request with AAC "HIGH" (lossy)**. TidalAPO flags such a downgrade; use PKCE for FLAC. |
+| PKCE (`pkce_login_url` / `pkce_get_auth_token` / `process_auth_token`) | You log in at `login.tidal.com`, land on an "Oops" page, paste that page's address (contains a one-time code) into the app | HI_RES_LOSSLESS, FLAC up to 24-bit/192 kHz (verified: FLAC 16/44.1 and 24/96 via MPEG-DASH) |
 
 Tokens are stored in the **Windows Credential Manager** via `keyring`
 (generic credentials named `TidalAPO/tidal`, split into chunks because a

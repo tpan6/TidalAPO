@@ -74,8 +74,9 @@ Console tools are in the same folder: `TidalAPO-cli.exe self-test | devices | pr
    file is only read; a copy goes to `%APPDATA%\TidalAPO\presets`. Edit the preamp, toggle filters,
    bypass, *Save as...*. The headroom line warns if preamp + filters can exceed 0 dBFS; the post-EQ
    peak readout flags real clipping. EQ-processed audio is never labelled bit-perfect.
-3. **TIDAL**: *Log in (browser)* (device code, up to 16/44.1 per tidalapi) or *Log in for Hi-Res (PKCE)*
-   (paste the redirect address; required for 24-bit). Your password is only ever typed into TIDAL's
+3. **TIDAL**: *Log in for Hi-Res (PKCE)* (paste the redirect address; needed for FLAC, including 24-bit).
+   *Log in (browser)* (device code) is simpler, but such sessions have been observed to receive lossy AAC
+   only; TidalAPO warns when TIDAL answers a lossless request with a lossy stream. Your password is only ever typed into TIDAL's
    own web page. Tokens go to the Windows Credential Manager.
 4. **Local files** tab: add files/folders, or create test tones (different pitch per rate).
 

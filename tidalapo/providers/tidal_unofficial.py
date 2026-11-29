@@ -61,7 +61,7 @@ log = logging.getLogger(__name__)
 PROVIDER = "tidal"
 QUALITIES = {
     "HI_RES_LOSSLESS": Quality.hi_res_lossless,   # FLAC up to 24/192 (needs PKCE login per tidalapi)
-    "LOSSLESS": Quality.high_lossless,            # FLAC 16/44.1
+    "LOSSLESS": Quality.high_lossless,            # FLAC 16/44.1 (PKCE; device-code sessions observed to get AAC)
     "HIGH": Quality.low_320k,                     # AAC 320 (lossy)
     "LOW": Quality.low_96k,                       # AAC 96 (lossy)
 }
@@ -244,8 +244,9 @@ class TidalUnofficialProvider(StreamingProvider):
         challenge = LoginChallenge(
             kind="device_code", url=url, user_code=link.user_code, expires_in=float(link.expires_in),
             instructions=("Open the link, sign in to TIDAL in your browser and approve this device. "
-                          "TidalAPO never sees your password. Note: per tidalapi, device-code login does "
-                          "not grant Hi-Res (24-bit) streams - use 'Login for Hi-Res (PKCE)' for that."),
+                          "TidalAPO never sees your password. Note: device-code sessions have been observed "
+                          "to receive lossy AAC only (no FLAC, no Hi-Res) - use 'Log in for Hi-Res (PKCE)' "
+                          "for lossless streams."),
         )
         outer: Future[bool] = Future()
 
@@ -307,7 +308,8 @@ class TidalUnofficialProvider(StreamingProvider):
         if self._state is not AuthState.LOGGED_IN:
             return "Not logged in"
         s = self._session
-        kind = "PKCE login (Hi-Res capable)" if getattr(s, "is_pkce", False) else "device-code login (up to 16/44.1)"
+        kind = ("PKCE login (Hi-Res capable)" if getattr(s, "is_pkce", False)
+                else "device-code login (may be limited to lossy AAC - use PKCE for FLAC)")
         country = getattr(s, "country_code", None) or "?"
         return f"Logged in - {kind}, country {country}, requested quality {self._quality}"
 
@@ -351,6 +353,15 @@ class TidalUnofficialProvider(StreamingProvider):
             playlists.append(PlaylistRef(PROVIDER, str(p.id), p.name, getattr(creator, "name", "") or "",
                                          getattr(p, "num_tracks", None)))
         return SearchResults(tracks=tracks, albums=albums, playlists=playlists)
+
+    def track(self, track_id: str) -> TrackRef:
+        """Look up one track by its TIDAL id (title, length and catalogue quality)."""
+        self._require_login()
+        try:
+            with self._lock:
+                return self._remember(self._session.track(int(track_id)))
+        except Exception as exc:
+            raise _translate(exc, "look up the track") from None
 
     def album_tracks(self, album_id: str) -> list[TrackRef]:
         self._require_login()

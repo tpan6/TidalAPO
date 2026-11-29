@@ -39,7 +39,7 @@ Record for each item: PASS / FAIL + what the status panel showed.
 
 | # | Steps | Expected |
 |---|---|---|
-| B1 | `TidalAPO-cli probe-tidal --quality LOSSLESS --search "<an album you know>"` | Browser opens `link.tidal.com/...`; you approve; account summary printed; "Stream delivered: FLAC 16-bit / 44.1 kHz ... BTS"; "FULL LENGTH CONFIRMED". |
+| B1 | `TidalAPO-cli probe-tidal --quality LOSSLESS --search "<an album you know>"` | Browser opens `link.tidal.com/...`; you approve; account summary printed; "FULL LENGTH CONFIRMED". Stream: "FLAC 16-bit / 44.1 kHz ... BTS", **or** (observed 2026-11-28) "MP4A 44.1 kHz HIGH (lossy)" followed by a `NOTE:` that TIDAL downgraded the device-code session - record which. |
 | B2 | `TidalAPO-cli probe-tidal --pkce --quality HI_RES_LOSSLESS --search "<a hi-res album>"` | Login page in the browser; paste the "Oops" page address into the terminal; "FLAC 24-bit / 96 kHz (or 192) HI_RES_LOSSLESS via MPEG-DASH"; "FULL LENGTH CONFIRMED". |
 | B3 | B2 plus `--play --device "wasapi/{...}" --eq preset.txt` | exclusive=confirmed, verdict=matched at the stream's rate, EQ enabled. |
 | B4 | GUI: "Log in for Hi-Res (PKCE)", search, play an album/playlist mixing 44.1 and 96/192 kHz tracks | Stream line shows TIDAL's format; source/output follow each track; MATCHED; no preview warning. |

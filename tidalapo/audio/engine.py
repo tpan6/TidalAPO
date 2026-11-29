@@ -107,17 +107,30 @@ class StreamInfo:
     #: e.g. "BTS (direct FLAC)" or "MPEG-DASH (FLAC in fMP4)".
     delivery: str | None = None
 
+    @property
+    def lossy(self) -> bool:
+        """True for a lossy codec (e.g. TIDAL's AAC "HIGH"/"LOW" streams)."""
+        codec = (self.codec or "").upper()
+        return codec.startswith(_LOSSY_CODECS) or (self.quality_label or "").upper() in _LOSSY_LABELS
+
     def describe(self) -> str:
         parts = []
         if self.codec:
             parts.append(self.codec)
-        if self.bit_depth and self.sample_rate:
+        if self.bit_depth and self.sample_rate and not self.lossy:  # a lossy codec has no PCM bit depth
             parts.append(f"{self.bit_depth}-bit / {self.sample_rate / 1000:g} kHz")
         elif self.sample_rate:
             parts.append(f"{self.sample_rate / 1000:g} kHz")
         if self.quality_label:
             parts.append(self.quality_label)
+        if self.lossy:
+            parts.append("(lossy)")
         return " ".join(parts) or "-"
+
+
+_LOSSY_CODECS = ("MP4A", "AAC", "MP3", "OPUS", "VORBIS", "AC-3", "EC-3", "AC3", "EAC3")
+#: TIDAL quality labels that are lossy AAC.
+_LOSSY_LABELS = ("HIGH", "LOW")
 
 
 @dataclass(frozen=True)

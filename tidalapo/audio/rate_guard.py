@@ -27,12 +27,20 @@ def evaluate_rate(source_rate: int | None, output_rate: int | None, allow_resamp
     return RateVerdict.RESAMPLED if allow_resampling else RateVerdict.BLOCKED
 
 
-def blocked_message(source_rate: int, output_rate: int) -> str:
+def blocked_message(source_rate: int, output_rate: int, exclusive: bool = True) -> str:
+    src, out = f"{source_rate / 1000:g} kHz", f"{output_rate / 1000:g} kHz"
+    if not exclusive:
+        # Shared mode: the rate is the Windows mix format, not a device limitation.
+        return (
+            f"Shared mode: Windows mixes this device at {out}, so the {src} track would be resampled. "
+            "Resampling is disabled, so playback was stopped before any audio was sent. "
+            f"Turn on 'WASAPI exclusive mode' to play it at {src}, or enable 'Allow resampling fallback'."
+        )
     return (
-        f"The device negotiated {output_rate / 1000:g} kHz for a {source_rate / 1000:g} kHz track. "
+        f"The device negotiated {out} for a {src} track. "
         "Resampling is disabled, so playback was stopped before any audio was sent. "
         "Enable 'Allow resampling fallback' to play it resampled, or use a device that "
-        f"supports {source_rate / 1000:g} kHz in exclusive mode."
+        f"supports {src} in exclusive mode."
     )
 
 

@@ -7,6 +7,7 @@ are redacted / never shown).
 
 Steps:
  1. Browser login (device-code link by default, --pkce for the Hi-Res capable flow).
+    Device-code sessions have been observed to receive lossy AAC only; use --pkce for FLAC.
  2. Pick a track (--track-id, or the first result of --search).
  3. Request a stream at --quality and report what TIDAL actually delivered
     (manifest type, codec, sample rate, bit depth, encryption/DRM checks).
@@ -64,6 +65,17 @@ class _Waiter:
                     return False
                 self.cv.wait(left)
             return True
+
+
+def lossy_downgrade_note(info, requested_quality: str, pkce: bool) -> str | None:
+    """Explain a lossless request answered with a lossy stream (None if there is nothing to say)."""
+    if info is None or not info.lossy or requested_quality not in ("LOSSLESS", "HI_RES_LOSSLESS"):
+        return None
+    note = f"TIDAL delivered a lossy stream ({info.describe()}) although {requested_quality} was requested."
+    if not pkce:
+        note += (" Device-code logins have been observed to receive AAC only;"
+                 " use the PKCE login (--pkce / 'Log in for Hi-Res (PKCE)') for FLAC.")
+    return note
 
 
 def verify_full_length(item: PlaybackItem, expected: float | None, timeout: float = 600.0) -> dict:
@@ -158,10 +170,11 @@ def main() -> int:
     setup_logging()
 
     from tidalapo.auth.token_store import MemoryTokenStore, default_token_store
-    from tidalapo.providers.base import ProviderError, TrackRef
+    from tidalapo.providers.base import ProviderError
     from tidalapo.providers.tidal_unofficial import TidalUnofficialProvider
 
-    store = default_token_store() if (a.remember or a.use_saved) else MemoryTokenStore()
+    store = (default_token_store() if (a.remember or a.use_saved)
+             else MemoryTokenStore(reason="not saved - pass --remember to keep the login"))
     provider = TidalUnofficialProvider(store, quality=a.quality)
     report: dict = {"kind": "REAL TIDAL INTEGRATION TEST (unofficial tidalapi)", "platform": platform.platform(),
                     "requested_quality": a.quality, "token_store": store.describe()}
@@ -192,21 +205,27 @@ def main() -> int:
         print(report["account"])
 
         if a.track_id:
-            track = TrackRef("tidal", str(a.track_id), f"track {a.track_id}")
+            # Look the track up so its length is known (needed for the full-length verdict).
+            track = provider.track(str(a.track_id))
         else:
             res = provider.search(a.search, limit=5)
             if not res.tracks:
                 print("Search returned no tracks.")
                 return 1
             track = res.tracks[0]
-        print(f"Track: {track.display}  (TIDAL id {track.id}, length {track.duration}s, catalogue quality {track.quality_hint})")
+        length = f"{track.duration:.0f} s" if track.duration else "unknown"
+        print(f"Track: {track.display}  (TIDAL id {track.id}, length {length}, catalogue quality {track.quality_hint})")
         report["track"] = {"id": track.id, "title": track.display, "duration": track.duration, "catalogue_quality": track.quality_hint}
 
         item = provider.resolve(track)
         info = item.stream_info
-        report["stream"] = asdict(info) if info else None
+        report["stream"] = (asdict(info) | {"lossy": info.lossy}) if info else None
         print(f"Stream delivered: {info.describe() if info else '-'}  via {info.delivery if info else '?'}"
               f"  (requested {a.quality})  - encryption/DRM checks passed")
+        note = lossy_downgrade_note(info, a.quality, pkce=bool(a.pkce or "PKCE" in report["account"]))
+        if note:
+            report["downgraded_to_lossy"] = True
+            print(f"  NOTE: {note}")
 
         if not a.no_verify_full_length:
             print("Decoding the complete stream (null output, faster than real time)...")
