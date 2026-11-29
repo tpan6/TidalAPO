@@ -18,31 +18,34 @@ OK = "#3fb950"
 WARN = "#d29922"
 BAD = "#f85149"
 
-FONT = '"Segoe UI Variable Text", "Segoe UI", "Noto Sans", sans-serif'
+FONT = ('"Segoe UI Variable Text", "Segoe UI", ".AppleSystemUIFont", "SF Pro Text", "Helvetica Neue", '
+        '"Noto Sans", sans-serif')
+NAV_IDLE = "#8c8c8c"        # TIDAL: white at 55 %
+SECTION = "#5c5c5c"         # TIDAL: white at 30-35 %
 
 STYLE = f"""
 * {{ font-family: {FONT}; }}
-QWidget {{ color: {TEXT}; font-size: 13px; }}
+QWidget {{ color: {TEXT}; font-size: 14px; }}
 QMainWindow, QDialog, QMessageBox {{ background: {BG}; }}
 QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QToolTip {{ background: {ELEVATED}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px; }}
 QLabel {{ background: transparent; }}
-QLabel#h1 {{ font-size: 30px; font-weight: 700; }}
+QLabel#h1 {{ font-size: 27px; font-weight: 700; }}
 QLabel#h2 {{ font-size: 19px; font-weight: 700; }}
 QLabel#h3 {{ font-size: 15px; font-weight: 700; }}
 QLabel#kicker {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spacing: 1px; }}
 QLabel#muted {{ color: {MUTED}; }}
 QLabel#dim {{ color: {DIM}; font-size: 12px; }}
-QLabel#sectionTitle {{ color: {MUTED}; font-size: 12px; font-weight: 600; padding: 10px 14px 4px 14px; }}
-QLabel#badge {{ background: {ACCENT_DIM}; color: {ACCENT}; border-radius: 6px; padding: 5px 10px;
-               font-size: 11px; font-weight: 700; }}
-QLabel#badge[state="warn"] {{ background: #3a2c0a; color: {WARN}; }}
-QLabel#badge[state="bad"] {{ background: #3d1210; color: {BAD}; }}
-QLabel#badge[state="idle"] {{ background: {ELEVATED}; color: {MUTED}; }}
+QLabel#sectionTitle {{ color: {SECTION}; font-size: 13px; font-weight: 600; padding: 12px 12px 4px 12px; }}
+QLabel#badge {{ background: #071a19; color: {ACCENT}; border: 1px solid #1d3533; border-radius: 17px;
+               padding: 7px 16px; font-size: 13px; font-weight: 600; }}
+QLabel#badge[state="warn"] {{ background: #1f1806; color: {WARN}; border-color: #3d300e; }}
+QLabel#badge[state="bad"] {{ background: #200b0a; color: {BAD}; border-color: #44201d; }}
+QLabel#badge[state="idle"] {{ background: #0e0e0e; color: {DIM}; border-color: {BORDER}; }}
 
 QWidget#sidebar {{ background: {SIDEBAR}; border-right: 1px solid #111; }}
-QWidget#queuePanel {{ background: {PANEL}; border-radius: 12px; }}
 QWidget#playerBar {{ background: #0b0b0b; border-top: 1px solid {BORDER}; }}
+QWidget#navPill {{ background: #141414; border-radius: 16px; }}
 
 QPushButton {{ background: {ELEVATED}; color: {TEXT}; border: none; border-radius: 17px; padding: 7px 18px;
               min-height: 20px; font-weight: 600; }}
@@ -51,10 +54,16 @@ QPushButton:pressed {{ background: #303030; }}
 QPushButton:disabled {{ color: {DIM}; background: #111; }}
 QPushButton#primary {{ background: {TEXT}; color: #000; }}
 QPushButton#primary:hover {{ background: #dcdcdc; }}
-QPushButton#nav {{ background: transparent; text-align: left; border-radius: 8px; padding: 6px 12px;
-                  min-height: 22px; font-weight: 600; color: #e6e6e6; }}
-QPushButton#nav:hover {{ background: {HOVER}; }}
-QPushButton#nav:checked {{ background: {SELECTED}; color: {TEXT}; }}
+QPushButton#bigPrimary, QPushButton#bigSecondary {{ border-radius: 22px; padding: 10px 24px; min-height: 24px;
+                                                   max-height: 24px; font-size: 16px; font-weight: 600; }}
+QPushButton#bigPrimary {{ background: {TEXT}; color: #101010; }}
+QPushButton#bigPrimary:hover {{ background: #dcdcdc; }}
+QPushButton#bigSecondary {{ background: #141414; color: {TEXT}; }}
+QPushButton#bigSecondary:hover {{ background: #232323; }}
+QPushButton#nav {{ background: transparent; text-align: left; border-radius: 12px; padding: 9px 12px;
+                  min-height: 22px; font-weight: 600; color: {NAV_IDLE}; }}
+QPushButton#nav:hover {{ color: {TEXT}; }}
+QPushButton#nav:checked {{ background: #262626; color: {TEXT}; }}
 QToolButton {{ background: transparent; border: none; border-radius: 16px; padding: 4px; color: {TEXT}; }}
 QToolButton:hover {{ background: {HOVER}; }}
 QToolButton:checked {{ background: transparent; }}
@@ -63,10 +72,11 @@ QToolButton#round:hover {{ background: {SELECTED}; }}
 QToolButton#playButton {{ background: {TEXT}; border-radius: 22px; }}
 QToolButton#playButton:hover {{ background: #dcdcdc; }}
 
-QLineEdit {{ background: {ELEVATED}; border: 1px solid transparent; border-radius: 18px; padding: 7px 14px;
+QLineEdit {{ background: {ELEVATED}; border: 1px solid transparent; border-radius: 16px; padding: 5px 12px;
             selection-background-color: {ACCENT}; selection-color: #000; }}
 QLineEdit:focus {{ border: 1px solid #3a3a3a; }}
-QLineEdit#filter {{ border-radius: 10px; background: #0d0d0d; border: 1px solid {BORDER}; }}
+QLineEdit#filter {{ border-radius: 8px; background: transparent; border: 1px solid #262626; padding: 9px 12px; }}
+QLineEdit#filter:focus {{ border: 1px solid #4a4a4a; }}
 
 QComboBox {{ background: {ELEVATED}; border-radius: 8px; padding: 6px 10px; }}
 QComboBox QAbstractItemView {{ background: {ELEVATED}; selection-background-color: {SELECTED}; border: 1px solid {BORDER}; }}
@@ -92,12 +102,17 @@ QTableView::item {{ border: none; padding-left: 6px; }}
 QTableView::item:hover {{ background: #141414; }}
 QTableWidget {{ gridline-color: {BORDER}; }}
 QHeaderView {{ background: transparent; }}
-QHeaderView::section {{ background: transparent; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER};
-                        padding: 6px; font-size: 11px; font-weight: 600; }}
+QHeaderView::section {{ background: transparent; color: #999999; border: none; border-bottom: 1px solid {BORDER};
+                        padding: 6px; font-size: 12px; font-weight: 600; }}
 
 QSlider::groove:horizontal {{ height: 4px; background: #3a3a3a; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {TEXT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {TEXT}; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; }}
+QSlider::groove:vertical {{ width: 4px; background: #2e2e2e; border-radius: 2px; }}
+QSlider::add-page:vertical {{ background: #2e2e2e; border-radius: 2px; }}
+QSlider::sub-page:vertical {{ background: #2e2e2e; border-radius: 2px; }}
+QSlider::handle:vertical {{ background: {TEXT}; width: 14px; height: 14px; margin: 0 -5px; border-radius: 7px; }}
+QSlider::handle:vertical:hover {{ background: {ACCENT}; }}
 
 QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 7px 16px; border-radius: 15px; margin-right: 6px;
                font-weight: 600; }}

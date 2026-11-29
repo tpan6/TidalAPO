@@ -8,6 +8,7 @@ login dialog flow. Not a WASAPI test.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from concurrent.futures import Future
@@ -179,7 +180,8 @@ def test_search_queue_play_and_auto_advance(app, tmp_path, monkeypatch):
         assert pump(app, 8, lambda: c.last_status.rate is RateVerdict.MATCHED and c.last_status.source.samplerate == 44100)
         assert "MATCHED" in w.output_panel.lbl_rate.text()
         assert "24-bit / 44.1 kHz" in w.output_panel.lbl_stream.text()
-        assert w.player.title.text() == "Tone 44100" and "44.1 kHz" in w.player.badge.text()
+        assert w.player.title.text() == "Tone 44100" and w.player.badge.text() == "24-bit 44.1kHz"
+        assert w.player.source.text().endswith('Search "tone"')
         assert c.queue.context == 'Search "tone"'
         assert page.tracks.source.playing_id == "0"
         assert pump(app, 10, lambda: c.last_status.source.samplerate == 96000 and c.last_status.rate is RateVerdict.MATCHED)
@@ -322,6 +324,63 @@ def test_library_navigation_queue_and_favorites(app, tmp_path):
         assert pump(app, 3, lambda: prov.added == [("p1", ["0"])])
         w.go("eq")
         assert w.current_page() is w.eq_page and w.sidebar.buttons["eq"].isChecked()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_each_device_keeps_its_own_eq(app, tmp_path):
+    from tidalapo.eq.device_eq import ParamFilter
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=2.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.set_output(device="dac-a")
+        c.set_param_filters([ParamFilter("PK", 1000, 4, 1.0)])          # editing turns the EQ on for dac-a
+        assert c.eq_state().enabled and c.eq_label() == "Parametric"
+        c.add_local_paths([str(files[44100])], play_now=True)
+        assert pump(app, 8, lambda: c.last_status.loaded and c.last_status.eq_enabled)
+        w._switch_device("dac-b")                                        # the quick picker's action
+        assert not c.eq_state().enabled and c.eq_label() == "off"
+        assert pump(app, 8, lambda: c.last_status.loaded and not c.last_status.eq_enabled)
+        assert not w.eq_view.switch.isChecked() and "off" in w.player.eq_btn.toolTip()
+        c.set_graphic_gains("graphic10", [2.0] * 10)
+        assert c.eq_label() == "10-band"
+        w._switch_device("dac-a")
+        assert c.eq_label() == "Parametric" and w.eq_view.switch.isChecked()
+        assert c.settings.device_eq["dac-b"]["mode"] == "graphic10"
+        assert w.eq_view.stack.currentWidget() is w.eq_view.parametric
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_parametric_graph_drag_and_wheel(app, tmp_path):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+
+    from tidalapo.eq.device_eq import ParamFilter
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.set_param_filters([ParamFilter("PK", 1000, 0.0, 1.0)])
+        w.go("eq")
+        g = w.eq_view.parametric.graph
+        g.resize(900, 320)
+        pump(app, 0.3)
+        node = g._nodes()[0].toPoint()
+        target = QPoint(int(g._x(4000)), int(g._y(6.0)))
+        QTest.mousePress(g, Qt.MouseButton.LeftButton, pos=node)
+        QTest.mouseMove(g, target)
+        QTest.mouseRelease(g, Qt.MouseButton.LeftButton, pos=target)
+        f = c.eq_state().param_filters()[0]
+        assert abs(math.log2(f.fc / 4000)) < 0.05 and abs(f.gain - 6.0) < 0.3
+        ev = QWheelEvent(QPointF(target), QPointF(g.mapToGlobal(target)), QPoint(0, 0), QPoint(0, 240),
+                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(g, ev)
+        assert pump(app, 1.5, lambda: c.eq_state().param_filters()[0].q > 1.2)   # wheel up: narrower
     finally:
         w.close()
         pump(app, 0.3)

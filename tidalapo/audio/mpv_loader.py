@@ -16,6 +16,7 @@ from types import ModuleType
 from typing import Any
 
 _DLL_NAMES = ("libmpv-2.dll", "mpv-2.dll")
+_DYLIB_NAMES = ("libmpv.2.dylib", "libmpv.dylib")
 
 
 def candidate_dirs() -> list[Path]:
@@ -24,13 +25,26 @@ def candidate_dirs() -> list[Path]:
     if env:
         dirs.append(Path(env))
     if getattr(sys, "frozen", False):
-        dirs.append(Path(sys.executable).resolve().parent)
+        exe_dir = Path(sys.executable).resolve().parent
+        dirs.append(exe_dir)
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             dirs.append(Path(meipass))
+        if sys.platform == "darwin":       # TidalAPO.app/Contents/MacOS -> ../Frameworks, ../Resources
+            dirs += [exe_dir.parent / "Frameworks", exe_dir.parent / "Resources"]
     repo_root = Path(__file__).resolve().parents[2]
     dirs.append(repo_root / "libmpv")
+    if sys.platform == "darwin":            # Homebrew (Apple Silicon, then Intel)
+        dirs += [Path("/opt/homebrew/lib"), Path("/usr/local/lib")]
     return dirs
+
+
+def find_macos_libmpv() -> Path | None:
+    for d in candidate_dirs():
+        for name in _DYLIB_NAMES:
+            if (d / name).is_file():
+                return d / name
+    return None
 
 
 def prepare_search_path() -> Path | None:
@@ -59,7 +73,30 @@ def _vulkan_loader_available(dll_dir: Path) -> bool:
         return False
 
 
+def _import_mpv_macos() -> ModuleType:
+    """python-mpv looks libmpv up with ctypes.util.find_library("mpv"), which does not search
+    Homebrew's lib folder or an app bundle - point it at the dylib we found."""
+    import ctypes.util  # noqa: PLC0415
+
+    lib = find_macos_libmpv()
+    original = ctypes.util.find_library
+    if lib is not None:
+        ctypes.util.find_library = lambda name: str(lib) if name == "mpv" else original(name)
+    try:
+        import mpv  # noqa: PLC0415
+    except OSError as exc:
+        raise RuntimeError("libmpv could not be loaded. Install it with Homebrew ('brew install mpv') or use the "
+                           f"TidalAPO.app build, which bundles it. ({exc})") from exc
+    finally:
+        ctypes.util.find_library = original
+    if lib is not None:
+        mpv._tidalapo_dll_dir = str(lib.parent)  # type: ignore[attr-defined]
+    return mpv
+
+
 def import_mpv() -> ModuleType:
+    if sys.platform == "darwin":
+        return _import_mpv_macos()
     found = prepare_search_path()
     try:
         import mpv  # noqa: PLC0415

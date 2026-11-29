@@ -212,6 +212,8 @@ def forward_wheel(widget: QWidget, e: Any) -> bool:
 HEADERS = ["#", "TITLE", "ARTIST", "ALBUM", "DATE ADDED", "TIME", "", "", ""]
 SORTABLE = {COL_NUM, COL_TITLE, COL_ARTIST, COL_ALBUM, COL_ADDED, COL_TIME}
 TRACK_ROLE = Qt.ItemDataRole.UserRole + 1
+ROW_H = 48       # TIDAL's track row height
+COVER = 42       # and cover size
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -348,13 +350,13 @@ class TrackDelegate(QStyledItemDelegate):
         if col == COL_TITLE:
             x = r.x() + 6
             if self.view.show_covers:
-                pm = images.get_loader().get(images_sized(t.cover, 160), 40, 4) if t.cover else None
+                pm = images.get_loader().get(images_sized(t.cover, 160), COVER, 2) if t.cover else None
                 if pm is None:
-                    pm = images.placeholder(40, "note", 4)
-                p.drawPixmap(x, r.y() + (r.height() - 40) // 2, pm)
-                x += 52
+                    pm = images.placeholder(COVER, "note", 2)
+                p.drawPixmap(x, r.y() + (r.height() - COVER) // 2, pm)
+                x += COVER + 12
             bold = QFont(font)
-            bold.setWeight(QFont.Weight.DemiBold)
+            bold.setWeight(QFont.Weight.Medium)
             p.setFont(bold)
             p.setPen(white)
             bfm = QFontMetrics(bold)
@@ -397,7 +399,7 @@ class TrackDelegate(QStyledItemDelegate):
         p.restore()
 
     def sizeHint(self, opt: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
-        return QSize(40, 56)
+        return QSize(40, ROW_H)
 
 
 class TrackTable(QTableView):
@@ -440,7 +442,7 @@ class TrackTable(QTableView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.verticalHeader().setVisible(False)
-        self.verticalHeader().setDefaultSectionSize(56)
+        self.verticalHeader().setDefaultSectionSize(ROW_H)
         hh = self.horizontalHeader()
         hh.setHighlightSections(False)
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -530,7 +532,7 @@ class TrackTable(QTableView):
             return
         n = self.proxy.rowCount() if self._fit_rows is None else min(self._fit_rows, self.proxy.rowCount())
         header = self.horizontalHeader().height() if not self.horizontalHeader().isHidden() else 0
-        self.setFixedHeight(max(n * 56 + header + 4, 60))
+        self.setFixedHeight(max(n * ROW_H + header + 4, 60))
 
     # --------------------------------------------------------------- input
     def wheelEvent(self, e) -> None:  # noqa: N802

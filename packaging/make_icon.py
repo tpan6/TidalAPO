@@ -49,6 +49,20 @@ def main() -> int:
     out.write_bytes(ico_bytes(pngs))
     logo_pixmap(512).save(str(ROOT / "packaging" / "tidalapo.png"), "PNG")
     print(f"wrote {out} ({len(SIZES)} sizes) and tidalapo.png")
+    if "--icns" in sys.argv:          # macOS app icon (needs Apple's iconutil, i.e. a Mac)
+        import shutil
+        import subprocess
+
+        iconset = ROOT / "packaging" / "tidalapo.iconset"
+        shutil.rmtree(iconset, ignore_errors=True)
+        iconset.mkdir()
+        for base in (16, 32, 128, 256, 512):
+            logo_pixmap(base).save(str(iconset / f"icon_{base}x{base}.png"), "PNG")
+            logo_pixmap(base * 2).save(str(iconset / f"icon_{base}x{base}@2x.png"), "PNG")
+        icns = ROOT / "packaging" / "tidalapo.icns"
+        subprocess.run(["iconutil", "-c", "icns", "-o", str(icns), str(iconset)], check=True)
+        shutil.rmtree(iconset, ignore_errors=True)
+        print(f"wrote {icns}")
     return 0
 
 

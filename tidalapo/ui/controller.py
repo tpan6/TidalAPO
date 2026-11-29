@@ -13,7 +13,8 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from tidalapo.audio.engine import AudioDevice, EngineStatus, OutputSettings, PlaybackEngine, PlaybackItem
-from tidalapo.eq import ApoImportResult, EqPreset, parse_apo_file
+from tidalapo.eq import ApoImportResult, EqPreset, analyse, parse_apo_file
+from tidalapo.eq.device_eq import MODE_LABELS, DeviceEq, ParamFilter, filters_from_preset
 from tidalapo.eq.presets import PresetStore
 from tidalapo.logsafe import redact
 from tidalapo.player.queue import PlayQueue
@@ -57,6 +58,7 @@ class Controller(QObject):
     deviceCapsReady = Signal(object)      # list[DeviceCapabilities]
     busy = Signal(bool, str)
     favoritesChanged = Signal()
+    deviceEqChanged = Signal()            # the current device's EQ settings (mode, bands, filters) changed
     libraryChanged = Signal(object)       # (list[FolderRef], list[PlaylistRef])
     modesChanged = Signal(bool, str)      # shuffle, repeat mode ("off" | "all" | "one")
     collectionChanged = Signal(object)    # set[str]: "library", "tracks", "albums", "artists", "playlist:<id>"
@@ -96,8 +98,14 @@ class Controller(QObject):
         self.queue.repeat_one = settings.repeat == "one"
         self.engine = engine_factory(self)
         self.last_status = self.engine.status()
-        if settings.eq_preset and settings.eq_preset in self.presets.names():
-            self._load_preset_quiet(settings.eq_preset)
+        self._eq_timer = QTimer(self)
+        self._eq_timer.setSingleShot(True)
+        self._eq_timer.setInterval(90)          # live EQ edits (dragging) are applied at most ~11x/s
+        self._eq_timer.timeout.connect(self._apply_eq)
+        if not settings.device_eq and settings.eq_preset:   # one-time migration of the old global EQ
+            settings.device_eq[settings.device] = DeviceEq(enabled=settings.eq_enabled, mode="preset",
+                                                           preset=settings.eq_preset).to_dict()
+        self._sync_library_preset()
         self._apply_eq()
 
     # ----------------------------------------------- engine listener (any thread)
@@ -430,6 +438,13 @@ class Controller(QObject):
         self.fetch(run, done, on_error=lambda e: self.message.emit("error", f"Could not add to the playlist: "
                                                                             f"{user_message(e)}"))
 
+    def create_playlist(self, title: str) -> None:
+        def done(pl: PlaylistRef) -> None:
+            self.message.emit("info", f"Created playlist {pl.title}")
+            self._apply_changes({"library"})
+        self.fetch(lambda: self.tidal.create_playlist(title), done,
+                   on_error=lambda e: self.message.emit("error", f"Could not create the playlist: {user_message(e)}"))
+
     def remove_from_playlist(self, playlist: PlaylistRef, track: TrackRef, index: int) -> None:
         def done(_r: Any) -> None:
             self.message.emit("info", f"Removed {track.title} from {playlist.title}")
@@ -509,10 +524,121 @@ class Controller(QObject):
             self.preset = None
             self.message.emit("error", f"Could not load preset '{name}': {exc}")
 
+    # Every output device has its own EQ (DeviceEq in settings.device_eq). self.preset is the
+    # library preset shown in "Preset library" mode (it may carry unsaved preamp/filter edits).
+
+    def eq_state(self) -> DeviceEq:
+        return DeviceEq.from_dict(self.settings.device_eq.get(self.settings.device))
+
+    def _store_eq(self, st: DeviceEq) -> None:
+        self.settings.device_eq[self.settings.device] = st.to_dict()
+
+    def _sync_library_preset(self) -> None:
+        st = self.eq_state()
+        if st.mode == "preset" and st.preset:
+            if self.preset is None or self.preset.name != st.preset:
+                if st.preset in self.presets.names():
+                    self._load_preset_quiet(st.preset)
+                else:
+                    self.preset = None
+        elif st.mode == "preset":
+            self.preset = None
+
+    def effective_preset(self) -> EqPreset | None:
+        st = self.eq_state()
+        return st.build(f"{MODE_LABELS[st.mode]} EQ", self.preset if st.mode == "preset" else None)
+
+    def eq_label(self) -> str:
+        st = self.eq_state()
+        if not st.enabled:
+            return "off"
+        if st.mode == "preset":
+            return self.preset.name if self.preset else "off"
+        return MODE_LABELS[st.mode]
+
     def _apply_eq(self) -> None:
-        enabled = self.settings.eq_enabled and self.preset is not None
-        self.engine.set_eq(self.preset, enabled)
-        self.eqChanged.emit(self.preset, enabled)
+        self._eq_timer.stop()
+        st = self.eq_state()
+        preset = self.effective_preset()
+        enabled = st.enabled and preset is not None and not preset.is_flat
+        self.engine.set_eq(preset, enabled)
+        self.eqChanged.emit(preset, enabled)
+
+    def _apply_eq_soon(self, live: bool) -> None:
+        if live:
+            if not self._eq_timer.isActive():
+                self._eq_timer.start()
+        else:
+            self._apply_eq()
+
+    def _edit_eq(self, change: Callable[[DeviceEq], None], live: bool = False, enable: bool = True) -> None:
+        st = self.eq_state()
+        change(st)
+        if enable:
+            st.enabled = True        # editing an EQ means you want to hear it
+        self._store_eq(st)
+        self._apply_eq_soon(live)
+        if not live:
+            self.deviceEqChanged.emit()
+
+    def set_eq_mode(self, mode: str) -> None:
+        def change(st: DeviceEq) -> None:
+            st.mode = mode
+        self._edit_eq(change, enable=False)
+        self._sync_library_preset()
+        self._apply_eq()
+        self.deviceEqChanged.emit()
+
+    def set_graphic_gain(self, mode: str, index: int, gain_db: float, live: bool = False) -> None:
+        def change(st: DeviceEq) -> None:
+            bands = getattr(st, mode)
+            bands[index] = round(float(gain_db), 2)
+            st.mode = mode
+        self._edit_eq(change, live)
+
+    def set_graphic_gains(self, mode: str, gains: list[float]) -> None:
+        def change(st: DeviceEq) -> None:
+            setattr(st, mode, [round(float(g), 2) for g in gains])
+            st.mode = mode
+        self._edit_eq(change)
+
+    def set_param_filters(self, filters: list[ParamFilter], live: bool = False) -> None:
+        def change(st: DeviceEq) -> None:
+            st.set_param_filters(filters)
+            st.mode = "parametric"
+        self._edit_eq(change, live)
+
+    def set_mode_preamp(self, preamp_db: float) -> None:
+        st = self.eq_state()
+        if st.mode == "preset":
+            self.set_preamp(preamp_db)
+            return
+
+        def change(s: DeviceEq) -> None:
+            s.preamp[s.mode] = round(float(preamp_db), 2)
+        self._edit_eq(change, enable=False)
+
+    def auto_preamp(self) -> float:
+        """Set the preamp so the EQ cannot boost above 0 dBFS (at the current or 48 kHz rate)."""
+        preset = self.effective_preset()
+        if preset is None:
+            return 0.0
+        rate = (self.last_status.source.samplerate if self.last_status else None) or 48000
+        suggested = round(min(0.0, analyse(preset.with_preamp(0.0), rate).suggested_preamp_db), 1)
+        self.set_mode_preamp(suggested)
+        return suggested
+
+    def load_preset_into_parametric(self, name: str) -> list[str]:
+        """Copy a library preset into the editable parametric EQ. Returns notes about skipped filters."""
+        preset = self.presets.load(name).preset
+        filters, skipped = filters_from_preset(preset)
+
+        def change(st: DeviceEq) -> None:
+            st.set_param_filters(filters)
+            st.preamp["parametric"] = preset.preamp_db
+            st.mode = "parametric"
+        self._edit_eq(change)
+        return skipped
 
     def import_preset(self, path: str) -> ApoImportResult:
         """Parse an Equalizer APO file (read-only) and copy it into the preset library.
@@ -525,16 +651,27 @@ class Controller(QObject):
         return result
 
     def select_preset(self, name: str | None) -> None:
+        """Use a library preset on the current device (or none)."""
+        st = self.eq_state()
+        st.mode = "preset"
+        st.preset = name or None
+        if name:
+            st.enabled = True
+        self._store_eq(st)
+        self.preset = None
         if name:
             self._load_preset_quiet(name)
-        else:
-            self.preset = None
         self.settings.eq_preset = self.preset.name if self.preset else None
         self._apply_eq()
+        self.deviceEqChanged.emit()
 
     def set_eq_enabled(self, enabled: bool) -> None:
+        st = self.eq_state()
+        st.enabled = bool(enabled)
+        self._store_eq(st)
         self.settings.eq_enabled = bool(enabled)
         self._apply_eq()
+        self.deviceEqChanged.emit()
 
     def set_preamp(self, preamp_db: float) -> None:
         if self.preset is not None and abs(self.preset.preamp_db - preamp_db) > 1e-9:
@@ -547,13 +684,20 @@ class Controller(QObject):
             self._apply_eq()
 
     def save_preset(self, name: str) -> None:
-        if self.preset is None:
+        """Save what the current device plays (any mode) to the preset library (Equalizer APO text)."""
+        preset = self.effective_preset()
+        if preset is None:
             return
-        path = self.presets.save(self.preset, name)
-        self.preset = self.preset.with_name(path.stem)
-        self.settings.eq_preset = path.stem
+        path = self.presets.save(preset, name)
+        if self.eq_state().mode == "preset":
+            self.preset = preset.with_name(path.stem)
+            st = self.eq_state()
+            st.preset = path.stem
+            self._store_eq(st)
+            self.settings.eq_preset = path.stem
         self.presetsChanged.emit(self.presets.names())
-        self.eqChanged.emit(self.preset, self.settings.eq_enabled)
+        self._apply_eq()
+        self.deviceEqChanged.emit()
 
     def delete_preset(self, name: str) -> None:
         self.presets.delete(name)
@@ -570,6 +714,7 @@ class Controller(QObject):
     def set_output(self, device: str | None = None, exclusive: bool | None = None,
                    allow_resampling: bool | None = None) -> None:
         s = self.settings
+        device_changed = device is not None and device != s.device
         if device is not None:
             s.device = device
         if exclusive is not None:
@@ -577,6 +722,10 @@ class Controller(QObject):
         if allow_resampling is not None:
             s.allow_resampling = bool(allow_resampling)
         self.engine.apply_output_settings(self.output_settings())
+        if device_changed:               # each DAC has its own EQ (or none)
+            self._sync_library_preset()
+            self._apply_eq()
+            self.deviceEqChanged.emit()
         st = self.last_status
         if st and (st.loaded or st.needs_reload) and self.queue.current() is not None:
             self.reload_current()

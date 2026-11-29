@@ -388,6 +388,13 @@ class MpvEngine(PlaybackEngine):
             if neg is None:
                 return ExclusiveState.REQUESTED
             return ExclusiveState.CONFIRMED if neg.exclusive else ExclusiveState.SHARED
+        if current_ao == "coreaudio_exclusive":
+            # macOS: mpv's coreaudio AO redirects to coreaudio_exclusive when exclusive output is
+            # requested; that AO only opens once it holds the device in hog mode (and it switches
+            # the device's physical format to the stream's rate when the DAC supports it).
+            return ExclusiveState.CONFIRMED
+        if current_ao == "coreaudio":
+            return ExclusiveState.SHARED
         return ExclusiveState.UNCONFIRMED
 
     def _check_guard(self) -> None:
@@ -424,7 +431,7 @@ class MpvEngine(PlaybackEngine):
                                    negotiation=neg.text if neg else None)
             autoplay = self._autoplay
         if excl is ExclusiveState.SHARED:
-            self._block("Exclusive mode was requested but WASAPI opened the device in shared mode; "
+            self._block("Exclusive mode was requested but the audio output opened the device in shared mode; "
                         "playback was stopped.", stop=True)
             return
         if verdict is RateVerdict.BLOCKED:
@@ -532,7 +539,8 @@ class MpvEngine(PlaybackEngine):
             name = entry.get("name") if isinstance(entry, dict) else None
             if not name:
                 continue
-            if self._settings.ao == "wasapi" and not (name == "auto" or name.startswith("wasapi/")):
+            ao = self._settings.ao
+            if ao in ("wasapi", "coreaudio") and not (name == "auto" or name.startswith(f"{ao}/")):
                 continue
             devices.append(AudioDevice(name=name, description=entry.get("description") or name))
         with self._lock:

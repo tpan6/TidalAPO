@@ -13,6 +13,8 @@ dist/
 libmpv/
 # Local probe output / generated test tones
 probe-output/
+packaging/tidalapo.icns
+packaging/tidalapo.iconset/
 *.wav
 # Never commit tokens or local settings
 *.session.json

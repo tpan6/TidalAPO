@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -132,12 +132,14 @@ def _filter_edit(placeholder: str) -> QLineEdit:
 
 def _play_buttons() -> tuple[QPushButton, QPushButton]:
     play = QPushButton("  Play")
-    play.setObjectName("primary")
-    play.setIcon(icons.icon("play", "#000000", 16))
+    play.setObjectName("bigPrimary")
+    play.setIcon(icons.icon("play", "#101010", 18))
     shuffle = QPushButton("  Shuffle")
-    shuffle.setIcon(icons.icon("shuffle", "#ffffff", 16))
+    shuffle.setObjectName("bigSecondary")
+    shuffle.setIcon(icons.icon("shuffle", "#ffffff", 18))
     for b in (play, shuffle):
-        b.setMinimumWidth(124)
+        b.setMinimumWidth(156)
+        b.setIconSize(QSize(18, 18))
         b.setCursor(Qt.CursorShape.PointingHandCursor)
     return play, shuffle
 
@@ -857,9 +859,12 @@ class EqualizerPage(_SettingsPage):
     key = "eq"
 
     def __init__(self, win: "MainWindow") -> None:
-        super().__init__(win, "Equalizer", "Parametric EQ from your Equalizer APO / Peace preset, applied inside "
-                         "TidalAPO in 64-bit float - Windows bypasses Equalizer APO in exclusive mode, so it is "
-                         "applied exactly once.", win.eq_panel)
+        from .eq_editors import EqualizerView
+
+        win.eq_view = EqualizerView(win.c, win.eq_panel, win.device_label)
+        super().__init__(win, "Equalizer", "Applied inside TidalAPO in 64-bit float, after decoding and before the "
+                         "DAC - in exclusive mode Windows bypasses Equalizer APO, so the EQ is applied exactly once. "
+                         "Every output device keeps its own EQ.", win.eq_view)
 
 
 class OutputPage(_SettingsPage):

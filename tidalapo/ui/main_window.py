@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QStackedWidget,
@@ -266,6 +267,7 @@ class MainWindow(QMainWindow):
         self.sidebar.navigate.connect(self.go)
         self.sidebar.openRef.connect(self.open)
         self.sidebar.refreshRequested.connect(lambda: c.sync(force=True))
+        self.sidebar.newPlaylist.connect(self._new_playlist)
         self.topbar.back.connect(self.back)
         self.topbar.forward.connect(self.forward)
         self.topbar.search.connect(self.show_search)
@@ -283,7 +285,10 @@ class MainWindow(QMainWindow):
         p.queueToggled.connect(self._set_queue_visible)
         p.nowPlaying.connect(self._now_playing)
         p.outputClicked.connect(lambda: self.go("output"))
+        p.deviceMenu.connect(self._device_menu)
         p.eqClicked.connect(lambda: self.go("eq"))
+        c.deviceEqChanged.connect(lambda: self.player.set_eq(self.c.eq_state().enabled and self.c.eq_label() != "off",
+                                                             self.c.eq_label()))
 
         q = self.queue_panel
         q.playIndex.connect(c.play_index)
@@ -361,6 +366,14 @@ class MainWindow(QMainWindow):
             self.c.add_to_playlist(tracks, None, title.strip())
         else:
             self.c.add_to_playlist(tracks, playlist)
+
+    def _new_playlist(self) -> None:
+        if not self.c.is_logged_in:
+            self._on_message("warning", "Log in to TIDAL (Account) first.")
+            return
+        title, ok = QInputDialog.getText(self, "New playlist", "Name of the new TIDAL playlist:")
+        if ok and title.strip():
+            self.c.create_playlist(title.strip())
 
     def copy_link(self, ref: Any) -> None:
         url = self.c.share_url(ref)
@@ -562,7 +575,7 @@ class MainWindow(QMainWindow):
         q = self.c.queue
         self.queue_panel.refresh(q)
         cur = q.current()
-        self.player.set_track(cur, self.c.is_favorite(cur))
+        self.player.set_track(cur, self.c.is_favorite(cur), q.context)
         self.now_page.set_track(cur)
         self.refresh_playing()
 
@@ -573,8 +586,64 @@ class MainWindow(QMainWindow):
         self.player.set_favorite(self.c.is_favorite(self.c.queue.current()))
 
     def _on_eq(self, preset, enabled: bool) -> None:
-        self.eq_panel.set_preset(preset, enabled)
-        self.player.set_eq(enabled, preset.name if preset else None)
+        st = self.c.eq_state()
+        self.eq_panel.set_preset(self.c.preset, st.enabled and st.mode == "preset" and self.c.preset is not None)
+        self.player.set_eq(enabled, self.c.eq_label())
+
+    # --------------------------------------------------------- output devices
+    def device_label(self, name: str | None = None) -> str:
+        name = name or self.c.settings.device
+        if name == "auto":
+            return "System default device"
+        for d in self.c.devices or self.c.engine.devices():
+            if d.name == name:
+                return d.description
+        return name
+
+    def _device_eq_text(self, name: str) -> str:
+        from tidalapo.eq.device_eq import MODE_LABELS, DeviceEq
+
+        st = DeviceEq.from_dict(self.c.settings.device_eq.get(name))
+        if not st.enabled:
+            return "EQ off"
+        return f"EQ: {st.preset}" if st.mode == "preset" and st.preset else f"EQ: {MODE_LABELS[st.mode]}"
+
+    def _device_menu(self) -> None:
+        """Quick output switcher (the headphones button) - the full Output page stays one click away."""
+        from PySide6.QtCore import QPoint
+
+        m = QMenu(self)
+        m.setToolTipsVisible(True)
+        head = m.addAction("Output device")
+        head.setEnabled(False)
+        devices = self.c.devices or self.c.engine.devices()
+        current = self.c.settings.device
+        names = [d.name for d in devices]
+        if current not in names:
+            names.insert(0, current)
+        for name in names:
+            act = m.addAction(f"{self.device_label(name)}    ·  {self._device_eq_text(name)}")
+            act.setCheckable(True)
+            act.setChecked(name == current)
+            act.triggered.connect(lambda _c=False, n=name: self._switch_device(n))
+        m.addSeparator()
+        excl = m.addAction("Exclusive mode (bit-perfect, sample rate follows each track)")
+        excl.setCheckable(True)
+        excl.setChecked(self.c.settings.exclusive)
+        excl.toggled.connect(lambda v: (self.c.set_output(exclusive=v), self.output_panel.set_requested(
+            v, self.c.settings.allow_resampling)))
+        m.addAction("Equalizer for this device...", lambda: self.go("eq"))
+        m.addAction("Output settings...", lambda: self.go("output"))
+        btn = self.player.out_btn
+        size = m.sizeHint()
+        m.exec(btn.mapToGlobal(QPoint(btn.width() - size.width(), -size.height() - 8)))
+
+    def _switch_device(self, name: str) -> None:
+        if name == self.c.settings.device:
+            return
+        self.c.set_output(device=name)
+        self.output_panel.set_devices(self.c.devices or self.c.engine.devices(), name)
+        self._show_toast(f"Output: {self.device_label(name)}  ·  {self._device_eq_text(name)}")
 
     def _space(self) -> None:
         if not isinstance(self.focusWidget(), QLineEdit):
