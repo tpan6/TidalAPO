@@ -49,6 +49,29 @@ def test_lossy_downgrade_note():
     assert lossy_downgrade_note(None, "LOSSLESS", pkce=False) is None
 
 
+def test_ico_container_layout():
+    import importlib.util
+    import struct
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("make_icon", Path(__file__).parents[1] / "packaging" / "make_icon.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    data = mod.ico_bytes([(16, b"\x89PNG-a"), (256, b"\x89PNG-bb")])
+    assert struct.unpack("<HHH", data[:6]) == (0, 1, 2)
+    w0, _h, _c, _r, _p, bpp, size0, off0 = struct.unpack("<BBBBHHII", data[6:22])
+    w1, _h, _c, _r, _p, _b, size1, off1 = struct.unpack("<BBBBHHII", data[22:38])
+    assert (w0, bpp, size0, off0) == (16, 32, 6, 38) and (w1, size1, off1) == (0, 7, 44)
+    assert data[off1:off1 + size1] == b"\x89PNG-bb"
+
+
+def test_clean_bio():
+    from tidalapo.providers.base import clean_bio
+
+    assert clean_bio('Played with [wimpLink artistId="1"]Peter Green[/wimpLink].<br/>Later') == \
+        "Played with Peter Green.\nLater"
+
+
 def test_stream_info_lossy_detection():
     assert StreamInfo(codec="MP4A.40.2").lossy
     assert StreamInfo(quality_label="LOW").lossy

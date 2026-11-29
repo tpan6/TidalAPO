@@ -25,9 +25,9 @@ from tidalapo.audio.engine import EngineStatus
 from tidalapo.eq import EqPreset, WidthType, analyse
 from tidalapo.eq.model import GAIN_KINDS
 
-_OK = "color: #1a7f37;"
-_WARN = "color: #9a6700; font-weight: bold;"
-_BAD = "color: #cf222e; font-weight: bold;"
+_OK = "color: #3fb950;"
+_WARN = "color: #d29922; font-weight: bold;"
+_BAD = "color: #f85149; font-weight: bold;"
 NONE_LABEL = "(no preset)"
 
 

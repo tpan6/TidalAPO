@@ -7,16 +7,27 @@ through :class:`Dispatcher`; provider calls (network) run on the thread pool.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from tidalapo.audio.engine import AudioDevice, EngineStatus, OutputSettings, PlaybackEngine, PlaybackItem
 from tidalapo.eq import ApoImportResult, EqPreset, parse_apo_file
 from tidalapo.eq.presets import PresetStore
 from tidalapo.logsafe import redact
 from tidalapo.player.queue import PlayQueue
-from tidalapo.providers.base import AuthState, LoginChallenge, ProviderError, StreamingProvider, TrackRef
+from tidalapo.providers.base import (
+    AlbumRef,
+    ArtistRef,
+    AuthState,
+    LoginChallenge,
+    MixRef,
+    PlaylistRef,
+    ProviderError,
+    StreamingProvider,
+    TrackRef,
+)
 from tidalapo.providers.local import resolve_local, tracks_from_paths
 from tidalapo.settings import AppSettings
 
@@ -45,6 +56,13 @@ class Controller(QObject):
     presetsChanged = Signal(object)       # list[str]
     deviceCapsReady = Signal(object)      # list[DeviceCapabilities]
     busy = Signal(bool, str)
+    favoritesChanged = Signal()
+    libraryChanged = Signal(object)       # (list[FolderRef], list[PlaylistRef])
+    modesChanged = Signal(bool, str)      # shuffle, repeat mode ("off" | "all" | "one")
+    collectionChanged = Signal(object)    # set[str]: "library", "tracks", "albums", "artists", "playlist:<id>"
+    playlistsChanged = Signal()           # playlist_groups (for "Add to playlist") reloaded
+
+    SYNC_INTERVAL_MS = 120_000
 
     def __init__(self, ao: str, settings: AppSettings, engine_factory: Callable[[Any], PlaybackEngine],
                  tidal: StreamingProvider, presets: PresetStore | None = None) -> None:
@@ -62,6 +80,20 @@ class Controller(QObject):
         self._lossy_warned: set[str] = set()
         self.last_status: EngineStatus | None = None
         self.devices: list[AudioDevice] = []
+        self.favorite_ids: set[str] = set()
+        self.favorite_album_ids: set[str] = set()
+        self.favorite_artist_ids: set[str] = set()
+        self.library: tuple[list, list] = ([], [])
+        self.playlist_groups: list[tuple[Any, list[PlaylistRef]]] = []
+        self._busy_count = 0
+        self._sync_running = False
+        self._last_sync = 0.0
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(self.SYNC_INTERVAL_MS)
+        self._sync_timer.timeout.connect(lambda: self.sync())
+        self.queue.shuffled = bool(settings.shuffle)
+        self.queue.repeat = settings.repeat == "all"
+        self.queue.repeat_one = settings.repeat == "one"
         self.engine = engine_factory(self)
         self.last_status = self.engine.status()
         if settings.eq_preset and settings.eq_preset in self.presets.names():
@@ -160,7 +192,7 @@ class Controller(QObject):
             self.engine.pause()
 
     def next(self, auto: bool = False) -> None:
-        nxt = self.queue.next_index()
+        nxt = self.queue.next_index(auto=auto)
         if nxt is None:
             if auto:
                 self.message.emit("info", "End of queue.")
@@ -219,6 +251,255 @@ class Controller(QObject):
         self.stop()
         self.queue.clear()
         self.queueChanged.emit()
+
+    def play_tracks(self, tracks: list[TrackRef], index: int = 0, context: str = "") -> None:
+        """Replace the queue with *tracks* and play from *index* (clicking a track in a list)."""
+        playable = [t for t in tracks if t is not None]
+        if not playable:
+            return
+        self.queue.replace(playable, index, context)
+        self.queueChanged.emit()
+        self.play_index(self.queue.index)
+
+    def queue_tracks(self, tracks: list[TrackRef], play_next: bool = False) -> None:
+        if not tracks:
+            return
+        if play_next and self.queue.current() is not None:
+            self.queue.insert_next(list(tracks))
+            self.queueChanged.emit()
+        else:
+            self.add_tracks(list(tracks))
+        n = len(tracks)
+        self.message.emit("info", f"{'Playing next' if play_next else 'Added to queue'}: "
+                                  f"{tracks[0].title if n == 1 else f'{n} tracks'}")
+
+    def tracks_for(self, ref) -> tuple[list[TrackRef], str]:
+        """(tracks, context title) of an album/playlist/mix/artist/track - runs on a worker thread."""
+        if isinstance(ref, TrackRef):
+            return [ref], ref.title
+        if isinstance(ref, AlbumRef):
+            return self.tidal.album_tracks(ref.id), ref.title
+        if isinstance(ref, PlaylistRef):
+            return self.tidal.playlist_tracks(ref.id), ref.title
+        if isinstance(ref, MixRef):
+            return self.tidal.mix_tracks(ref.id), ref.title
+        if isinstance(ref, ArtistRef):
+            page = self.tidal.artist_page(ref.id)
+            return (page.top_tracks if page else []), ref.name
+        return [], ""
+
+    def play_ref(self, ref, shuffle: bool = False) -> None:
+        def done(result: tuple[list[TrackRef], str]) -> None:
+            tracks, context = result
+            if shuffle:
+                self.set_shuffle(True)
+            self.play_tracks(tracks, 0, context)
+        self.fetch(lambda: self.tracks_for(ref), done, "the tracks")
+
+    def queue_ref(self, ref) -> None:
+        self.fetch(lambda: self.tracks_for(ref), lambda r: self.queue_tracks(r[0]), "the tracks")
+
+    def set_shuffle(self, on: bool) -> None:
+        self.queue.set_shuffle(bool(on))
+        self.settings.shuffle = self.queue.shuffled
+        self.queueChanged.emit()
+        self.modesChanged.emit(self.queue.shuffled, self.queue.repeat_mode)
+
+    def cycle_repeat(self) -> None:
+        self.settings.repeat = self.queue.cycle_repeat()
+        self.modesChanged.emit(self.queue.shuffled, self.queue.repeat_mode)
+
+    # ------------------------------------------------------------ background
+    def fetch(self, fn: Callable[[], Any], on_done: Callable[[Any], None], what: str = "data",
+              on_error: Callable[[BaseException], None] | None = None) -> None:
+        """Run a provider call on the thread pool; *on_done* gets the result on the UI thread."""
+        self._busy_count += 1
+        self.busy.emit(True, "Loading ...")
+
+        def finish() -> None:
+            self._busy_count = max(0, self._busy_count - 1)
+            if not self._busy_count:
+                self.busy.emit(False, "")
+
+        def done(result: Any) -> None:
+            finish()
+            on_done(result)
+
+        def failed(exc: BaseException) -> None:
+            finish()
+            if on_error is not None:
+                on_error(exc)
+            else:
+                self.message.emit("error", f"Could not load {what}: {user_message(exc)}")
+
+        self._worker.run(fn, done, failed)
+
+    # --------------------------------------------------------------- library
+    def load_library(self, refresh: bool = False) -> None:
+        if not self.is_logged_in:
+            return
+        if refresh:
+            self.tidal.invalidate_cache()
+
+        def done(lib) -> None:
+            self.library = lib
+            self.libraryChanged.emit(lib)
+        quiet = lambda what: lambda e: log.warning("%s not loaded: %s", what, user_message(e))  # noqa: E731
+        self.fetch(self.tidal.library_root, done, "your playlists")
+        self.fetch(self.tidal.favorite_track_ids, self._set_favorites, "your favorites", on_error=quiet("favorites"))
+        self.fetch(self.tidal.favorite_album_ids, lambda ids: self._set_ids("favorite_album_ids", ids), "albums",
+                   on_error=quiet("saved albums"))
+        self.fetch(self.tidal.favorite_artist_ids, lambda ids: self._set_ids("favorite_artist_ids", ids), "artists",
+                   on_error=quiet("followed artists"))
+        self.load_playlist_groups()
+        if not self._sync_timer.isActive():
+            self._sync_timer.start()
+        self.sync(force=True)   # first call: snapshot only
+
+    def load_playlist_groups(self) -> None:
+        def done(groups) -> None:
+            self.playlist_groups = groups
+            self.playlistsChanged.emit()
+        self.fetch(self.tidal.all_playlists, done, "your playlists",
+                   on_error=lambda e: log.warning("playlist list not loaded: %s", user_message(e)))
+
+    def _set_ids(self, attr: str, ids: set[str]) -> None:
+        setattr(self, attr, set(ids))
+        self.favoritesChanged.emit()
+
+    def editable_playlists(self) -> list[tuple[Any, list[PlaylistRef]]]:
+        return [(folder, [p for p in pls if p.editable]) for folder, pls in self.playlist_groups
+                if any(p.editable for p in pls)]
+
+    def in_library(self, playlist: PlaylistRef) -> bool:
+        return any(p.id == playlist.id for _f, pls in self.playlist_groups for p in pls)
+
+    # ------------------------------------------------------------------ sync
+    def sync(self, force: bool = False, min_gap: float = 30.0) -> None:
+        """Ask TIDAL what changed (playlists, saved tracks/albums/artists) and refresh what is affected."""
+        if not self.is_logged_in or self._sync_running:
+            return
+        if not force and time.monotonic() - self._last_sync < min_gap:
+            return
+        self._sync_running = True
+        self._last_sync = time.monotonic()
+
+        def done(changed: set[str]) -> None:
+            self._sync_running = False
+            if changed:
+                self._apply_changes(changed)
+
+        def failed(exc: BaseException) -> None:
+            self._sync_running = False
+            log.info("sync skipped: %s", user_message(exc))
+        self._worker.run(self.tidal.sync_changes, done, failed)
+
+    def _apply_changes(self, changed: set[str]) -> None:
+        log.info("TIDAL changes: %s", ", ".join(sorted(changed)))
+        if "library" in changed or any(c.startswith("playlist:") for c in changed):
+            self.fetch(self.tidal.library_root, lambda lib: (setattr(self, "library", lib),
+                                                             self.libraryChanged.emit(lib)), "your playlists")
+            self.load_playlist_groups()
+        if "tracks" in changed:
+            self.fetch(self.tidal.favorite_track_ids, self._set_favorites, "your favorites")
+        if "albums" in changed:
+            self.fetch(self.tidal.favorite_album_ids, lambda ids: self._set_ids("favorite_album_ids", ids), "albums")
+        if "artists" in changed:
+            self.fetch(self.tidal.favorite_artist_ids, lambda ids: self._set_ids("favorite_artist_ids", ids),
+                       "artists")
+        self.collectionChanged.emit(set(changed))
+
+    # ------------------------------------------------- changes made here -> TIDAL
+    def add_to_playlist(self, tracks: list[TrackRef], playlist: PlaylistRef | None, new_title: str = "") -> None:
+        tracks = [t for t in tracks if t.provider == "tidal"]
+        if not tracks:
+            self.message.emit("info", "Only TIDAL tracks can be added to TIDAL playlists.")
+            return
+        ids = [t.id for t in tracks]
+
+        def run() -> tuple[PlaylistRef, int]:
+            target = playlist or self.tidal.create_playlist(new_title or "New playlist")
+            return target, self.tidal.add_to_playlist(target.id, ids)
+
+        def done(result: tuple[PlaylistRef, int]) -> None:
+            target, added = result
+            skipped = len(ids) - added
+            self.message.emit("info", f"Added {added} track{'s' if added != 1 else ''} to {target.title}"
+                                      + (f" ({skipped} already in it)" if skipped > 0 else ""))
+            self._apply_changes({"library", f"playlist:{target.id}"})
+        self.fetch(run, done, on_error=lambda e: self.message.emit("error", f"Could not add to the playlist: "
+                                                                            f"{user_message(e)}"))
+
+    def remove_from_playlist(self, playlist: PlaylistRef, track: TrackRef, index: int) -> None:
+        def done(_r: Any) -> None:
+            self.message.emit("info", f"Removed {track.title} from {playlist.title}")
+            self._apply_changes({f"playlist:{playlist.id}"})
+        self.fetch(lambda: self.tidal.remove_from_playlist(playlist.id, track.id, index), done,
+                   on_error=lambda e: self.message.emit("error", f"Could not remove the track: {user_message(e)}"))
+
+    def _toggle(self, attr: str, item_id: str, setter: Callable[[str, bool], None], label: str,
+                change: str) -> None:
+        ids: set[str] = getattr(self, attr)
+        add = item_id not in ids
+        (ids.add if add else ids.discard)(item_id)          # optimistic
+        self.favoritesChanged.emit()
+
+        def failed(exc: BaseException) -> None:
+            (ids.discard if add else ids.add)(item_id)
+            self.favoritesChanged.emit()
+            self.message.emit("error", f"Could not update My Collection: {user_message(exc)}")
+        self.fetch(lambda: setter(item_id, add),
+                   lambda _r: (self.message.emit("info", f"{'Added' if add else 'Removed'} {label}"),
+                               self._apply_changes({change})), on_error=failed)
+
+    def toggle_album_favorite(self, album: AlbumRef) -> None:
+        self._toggle("favorite_album_ids", album.id, self.tidal.set_album_favorite, album.title, "albums")
+
+    def toggle_artist_favorite(self, artist: ArtistRef) -> None:
+        self._toggle("favorite_artist_ids", artist.id, self.tidal.set_artist_favorite,
+                     f"{artist.name} ({'following' if artist.id not in self.favorite_artist_ids else 'unfollowed'})",
+                     "artists")
+
+    def toggle_playlist_favorite(self, playlist: PlaylistRef) -> None:
+        add = not self.in_library(playlist)
+
+        def done(_r: Any) -> None:
+            self.message.emit("info", f"{'Added' if add else 'Removed'} {playlist.title}")
+            self._apply_changes({"library"})
+        self.fetch(lambda: self.tidal.set_playlist_favorite(playlist.id, add), done,
+                   on_error=lambda e: self.message.emit("error", f"Could not update My Collection: {user_message(e)}"))
+
+    def play_track_radio(self, track: TrackRef) -> None:
+        self.fetch(lambda: [track] + self.tidal.track_radio(track.id),
+                   lambda tracks: self.play_tracks(tracks, 0, f"{track.title} radio"), "the track radio")
+
+    def share_url(self, ref: Any) -> str | None:
+        return self.tidal.share_url(ref)
+
+    def _set_favorites(self, ids: set[str]) -> None:
+        self.favorite_ids = set(ids)
+        self.favoritesChanged.emit()
+
+    def is_favorite(self, track: TrackRef | None) -> bool:
+        return track is not None and track.id in self.favorite_ids
+
+    def toggle_favorite(self, track: TrackRef | None) -> None:
+        if track is None or track.provider != "tidal":
+            if track is not None:
+                self.message.emit("info", "Only TIDAL tracks can be added to My Collection.")
+            return
+        add = track.id not in self.favorite_ids
+        (self.favorite_ids.add if add else self.favorite_ids.discard)(track.id)   # optimistic
+        self.favoritesChanged.emit()
+
+        def failed(exc: BaseException) -> None:
+            (self.favorite_ids.discard if add else self.favorite_ids.add)(track.id)
+            self.favoritesChanged.emit()
+            self.message.emit("error", f"Could not update My Collection: {user_message(exc)}")
+        self.fetch(lambda: self.tidal.set_track_favorite(track.id, add),
+                   lambda _r: self.message.emit("info", f"{'Added to' if add else 'Removed from'} My Collection: "
+                                                        f"{track.title}"),
+                   on_error=failed)
 
     # --------------------------------------------------------------------- EQ
     def _load_preset_quiet(self, name: str) -> None:
@@ -316,6 +597,7 @@ class Controller(QObject):
             self._emit_auth()
             if ok:
                 self.message.emit("info", "TIDAL session restored.")
+                self.load_library()
         self._worker.run(self.tidal.restore_session, done,
                          lambda e: (self._emit_auth(), self.message.emit("warning", f"TIDAL: {user_message(e)}")))
 
@@ -342,6 +624,8 @@ class Controller(QObject):
     def _login_finished(self, ok: bool) -> None:
         self._emit_auth()
         self.message.emit("info" if ok else "error", "Logged in to TIDAL." if ok else "TIDAL login was not completed.")
+        if ok:
+            self.load_library()
 
     def _login_failed(self, exc: BaseException) -> None:
         self._emit_auth()
@@ -349,6 +633,13 @@ class Controller(QObject):
 
     def logout(self) -> None:
         self.tidal.logout()
+        self._sync_timer.stop()
+        self.favorite_ids = set()
+        self.favorite_album_ids, self.favorite_artist_ids = set(), set()
+        self.playlist_groups = []
+        self.library = ([], [])
+        self.favoritesChanged.emit()
+        self.libraryChanged.emit(self.library)
         self._emit_auth()
         self.message.emit("info", "Logged out of TIDAL (session removed from the credential store).")
 
@@ -378,6 +669,7 @@ class Controller(QObject):
 
     # --------------------------------------------------------------- shutdown
     def shutdown(self) -> None:
+        self._sync_timer.stop()
         try:
             self.settings.save()
         except Exception as exc:
