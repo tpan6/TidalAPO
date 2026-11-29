@@ -42,7 +42,8 @@ class OutputPanel(QGroupBox):
         self.device_combo = QComboBox()
         self.device_combo.setMinimumWidth(260)
         self.device_combo.currentIndexChanged.connect(self._device_changed)
-        self.exclusive_box = QCheckBox("WASAPI exclusive mode")
+        self.exclusive_box = QCheckBox("Exclusive mode (CoreAudio hog mode - the DAC follows each track's rate)"
+                                       if ao == "coreaudio" else "WASAPI exclusive mode")
         self.exclusive_box.toggled.connect(lambda v: None if self._updating else self.exclusiveToggled.emit(v))
         self.resample_box = QCheckBox("Allow resampling fallback (output is then labelled RESAMPLED)")
         self.resample_box.setToolTip("Off (default): a track whose rate the DAC rejects in exclusive mode is stopped "
@@ -86,7 +87,7 @@ class OutputPanel(QGroupBox):
         lay.addWidget(self.exclusive_box)
         lay.addWidget(self.resample_box)
         lay.addLayout(form)
-        if ao != "wasapi":
+        if ao not in ("wasapi", "coreaudio"):
             dev = QLabel(f"Development mode: audio output '{ao}' - this is NOT WASAPI; exclusive mode cannot be confirmed.")
             dev.setStyleSheet(_WARN)
             dev.setWordWrap(True)

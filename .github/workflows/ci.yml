@@ -56,3 +56,29 @@ jobs:
           name: TidalAPO-portable-win64
           path: dist/TidalAPO
           retention-days: 14
+
+  macos-arm64-build:
+    # Apple Silicon: real libmpv from Homebrew (bundled into the app), PyInstaller .app,
+    # frozen self-test. Runners have no DAC - exclusive (hog mode) output stays a manual test.
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: brew install mpv
+      - run: python -m pip install -r requirements-build.txt
+      - run: python -m pytest -q
+        env:
+          QT_QPA_PLATFORM: offscreen
+          TIDALAPO_REQUIRE_LIBMPV: "1"
+      - run: python packaging/make_icon.py --icns
+      - run: python -m PyInstaller packaging/tidalapo_macos.spec --noconfirm --clean
+      - run: dist/TidalAPO.app/Contents/MacOS/TidalAPO-cli self-test
+      - run: ditto -c -k --sequesterRsrc --keepParent dist/TidalAPO.app dist/TidalAPO-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TidalAPO-macos-arm64
+          path: dist/TidalAPO-macos-arm64.zip
+          retention-days: 14

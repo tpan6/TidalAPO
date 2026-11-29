@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from tidalapo.paths import settings_path
@@ -27,6 +27,8 @@ class AppSettings:
     shuffle: bool = False
     repeat: str = "off"            # "off" | "all" | "one"
     queue_visible: bool = True
+    #: EQ per output device: device name -> DeviceEq.to_dict() (see tidalapo.eq.device_eq).
+    device_eq: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppSettings":
@@ -45,6 +47,8 @@ class AppSettings:
         s.volume = min(100.0, max(0.0, float(s.volume)))
         if s.repeat not in ("off", "all", "one"):
             s.repeat = "off"
+        if not isinstance(s.device_eq, dict):
+            s.device_eq = {}
         return s
 
     def save(self, path: Path | None = None) -> None:

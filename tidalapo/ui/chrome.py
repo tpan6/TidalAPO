@@ -56,41 +56,57 @@ NAV = [
 ]
 
 
+def _folder_tile(size: int) -> QPixmap:
+    """TIDAL-style dark folder tile (sidebar)."""
+    from PySide6.QtCore import QRectF
+
+    dpr = 2.0
+    pm = QPixmap(int(size * dpr), int(size * dpr))
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#242429"))
+    p.drawRoundedRect(QRectF(0, 0, size * dpr, size * dpr), 3 * dpr, 3 * dpr)
+    glyph = icons.pixmap("folder", "#b8b8b8", size // 2, stroke=1.6, dpr=dpr)
+    g = glyph.width()
+    p.drawPixmap(QRectF((size * dpr - g) / 2, (size * dpr - g) / 2, g, g), glyph, QRectF(0, 0, g, g))
+    p.end()
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
 class _SideDelegate(QStyledItemDelegate):
     def sizeHint(self, opt: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
-        return QSize(200, 50)
+        return QSize(200, 52)
 
     def paint(self, p: QPainter, opt: QStyleOptionViewItem, index: QModelIndex) -> None:
         ref = index.data(REF_ROLE)
         r = opt.rect
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if opt.state & QStyle.StateFlag.State_Selected:
-            p.setBrush(QColor(theme.SELECTED))
+        if opt.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
+            p.setBrush(QColor("#1a1a1a"))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(r.adjusted(4, 1, -4, -1), 8, 8)
-        elif opt.state & QStyle.StateFlag.State_MouseOver:
-            p.setBrush(QColor(theme.HOVER))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(r.adjusted(4, 1, -4, -1), 8, 8)
+            p.drawRoundedRect(r.adjusted(2, 1, -4, -1), 12, 12)
         kind = card_kind(ref)
         url = card_image(ref)
-        pm = images.get_loader().get(images_sized(url, 160), 36, 4) if url and kind != "folder" else None
+        pm = images.get_loader().get(images_sized(url, 160), 36, 3) if url and kind != "folder" else None
         if pm is None:
-            pm = images.placeholder(36, kind if kind in ("folder", "playlist") else "note", 4)
-        p.drawPixmap(r.x() + 12, r.y() + 7, pm)
-        x = r.x() + 58
+            pm = _folder_tile(36) if kind == "folder" else images.placeholder(36, "playlist", 3)
+        p.drawPixmap(r.x() + 10, r.y() + 8, pm)
+        x = r.x() + 56
         w = r.right() - x - 8
         bold = QFont(opt.font)
-        bold.setWeight(QFont.Weight.DemiBold)
+        bold.setWeight(QFont.Weight.Medium)
         p.setFont(bold)
         p.setPen(QColor(theme.TEXT))
-        p.drawText(QRect(x, r.y() + 6, w, 20), int(Qt.AlignmentFlag.AlignVCenter),
+        p.drawText(QRect(x, r.y() + 7, w, 20), int(Qt.AlignmentFlag.AlignVCenter),
                    _elide(QFontMetrics(bold), card_title(ref), w))
-        small = scaled_font(opt.font, 0.9)
+        small = scaled_font(opt.font, 0.86)
         p.setFont(small)
-        p.setPen(QColor(theme.MUTED))
-        p.drawText(QRect(x, r.y() + 25, w, 18), int(Qt.AlignmentFlag.AlignVCenter),
+        p.setPen(QColor(theme.NAV_IDLE))
+        p.drawText(QRect(x, r.y() + 26, w, 18), int(Qt.AlignmentFlag.AlignVCenter),
                    _elide(QFontMetrics(small), card_subtitle(ref), w))
         p.restore()
 
@@ -99,18 +115,27 @@ class Sidebar(QWidget):
     navigate = Signal(str)
     openRef = Signal(object)      # FolderRef | PlaylistRef
     refreshRequested = Signal()
+    newPlaylist = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("sidebar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(250)
+        self.setFixedWidth(224)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 14, 6, 8)
-        lay.setSpacing(1)
-        brand = label("TidalAPO", "h3")
-        brand.setContentsMargins(12, 0, 0, 10)
-        lay.addWidget(brand)
+        lay.setSpacing(2)
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(10, 0, 0, 12)
+        logo = QLabel()
+        lp = icons.logo_pixmap(56)
+        lp.setDevicePixelRatio(2.0)
+        logo.setPixmap(lp)
+        brand_row.addWidget(logo)
+        brand_row.addSpacing(6)
+        brand_row.addWidget(label("TidalAPO", "h3"))
+        brand_row.addStretch(1)
+        lay.addLayout(brand_row)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.buttons: dict[str, QPushButton] = {}
@@ -120,7 +145,7 @@ class Sidebar(QWidget):
             for key, text, icon in items:
                 b = QPushButton(f"  {text.replace('&', '&&')}")
                 b.setObjectName("nav")
-                b.setIcon(icons.icon(icon, "#d0d0d0", 18, theme.TEXT))
+                b.setIcon(icons.icon(icon, theme.NAV_IDLE, 18, theme.TEXT))
                 b.setIconSize(QSize(18, 18))
                 b.setCheckable(True)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -132,7 +157,10 @@ class Sidebar(QWidget):
         head.setContentsMargins(0, 0, 4, 0)
         head.addWidget(label("All playlists", "sectionTitle"))
         head.addStretch(1)
-        refresh = tool_button("refresh", "Reload playlists from TIDAL", 16, color=theme.MUTED)
+        new = tool_button("plus", "New playlist", 16, color=theme.NAV_IDLE)
+        new.clicked.connect(self.newPlaylist.emit)
+        head.addWidget(new)
+        refresh = tool_button("refresh", "Sync with TIDAL now", 16, color=theme.NAV_IDLE)
         refresh.clicked.connect(self.refreshRequested.emit)
         head.addWidget(refresh)
         lay.addSpacing(6)
@@ -182,12 +210,19 @@ class TopBar(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(24, 12, 20, 6)
         lay.setSpacing(6)
-        self.back_btn = tool_button("back", "Back", 18, object_name="round")
-        self.fwd_btn = tool_button("forward", "Forward", 18, object_name="round")
+        pill = QWidget()
+        pill.setObjectName("navPill")
+        pill.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        pl = QHBoxLayout(pill)
+        pl.setContentsMargins(4, 2, 4, 2)
+        pl.setSpacing(0)
+        self.back_btn = tool_button("back", "Back (Alt+Left)", 18)
+        self.fwd_btn = tool_button("forward", "Forward (Alt+Right)", 18)
         self.back_btn.clicked.connect(self.back.emit)
         self.fwd_btn.clicked.connect(self.forward.emit)
-        lay.addWidget(self.back_btn)
-        lay.addWidget(self.fwd_btn)
+        pl.addWidget(self.back_btn)
+        pl.addWidget(self.fwd_btn)
+        lay.addWidget(pill)
         lay.addSpacing(16)
         self.busy = label("", "dim")
         lay.addWidget(self.busy)
@@ -195,7 +230,7 @@ class TopBar(QWidget):
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Search")
         self.edit.setClearButtonEnabled(True)
-        self.edit.setFixedWidth(320)
+        self.edit.setFixedWidth(280)
         self.edit.addAction(icons.icon("search", theme.MUTED, 16), QLineEdit.ActionPosition.LeadingPosition)
         self.edit.returnPressed.connect(lambda: self.edit.text().strip() and self.search.emit(self.edit.text().strip()))
         lay.addWidget(self.edit)
@@ -309,10 +344,9 @@ class QueuePanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("queuePanel")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFixedWidth(340)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 14, 6, 6)
+        lay.setContentsMargins(6, 22, 14, 14)
         head = QHBoxLayout()
         head.setContentsMargins(10, 0, 4, 0)
         head.addWidget(label("Play queue", "h3"))
@@ -343,6 +377,16 @@ class QueuePanel(QWidget):
         lay.addWidget(self.empty)
         lay.addWidget(self.view, 1)
         images.get_loader().loaded.connect(lambda _u: self.view.viewport().update())
+
+    def paintEvent(self, e) -> None:  # noqa: N802 - a floating rounded card, inset from the edges
+        from PySide6.QtCore import QRectF
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(theme.PANEL))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0, 8, -8, -8), 14, 14)
+        p.end()
 
     def refresh(self, q: PlayQueue) -> None:
         rows: list[tuple[str, Any, Any]] = []
@@ -391,64 +435,79 @@ class PlayerBar(QWidget):
     favoriteClicked = Signal()
     queueToggled = Signal(bool)
     nowPlaying = Signal(str)     # tab: "lyrics" | "similar" | "signal"
-    outputClicked = Signal()
+    outputClicked = Signal()     # quality badge: the Output page
+    deviceMenu = Signal()        # headphones button: quick device picker
     eqClicked = Signal()
 
     def __init__(self, volume: int, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("playerBar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedHeight(92)
+        self.setFixedHeight(88)
         self._seeking = False
         self._duration: float | None = None
         self._track: TrackRef | None = None
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 10, 20, 10)
-        # left: cover + title
+        lay.setContentsMargins(16, 8, 20, 8)
+        # left: cover + title / artist / playing from
         left = QHBoxLayout()
         left.setSpacing(12)
         self.cover = QLabel()
-        self.cover.setFixedSize(60, 60)
+        self.cover.setFixedSize(52, 52)
         self.cover.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cover.setToolTip("Now playing")
         self.cover.mousePressEvent = lambda _e: self.nowPlaying.emit("")
-        self.cover.setPixmap(images.placeholder(60, "note", 4))
+        self.cover.setPixmap(images.placeholder(52, "note", 3))
         left.addWidget(self.cover)
         texts = QVBoxLayout()
-        texts.setSpacing(0)
+        texts.setSpacing(1)
         texts.addStretch(1)
-        self.title = label("", "h3")
-        self.artist = label("", "muted")
-        texts.addWidget(self.title)
-        texts.addWidget(self.artist)
+        self.title = QLabel("")
+        self.title.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self.artist = QLabel("")
+        self.artist.setStyleSheet(f"font-size: 13px; color: {theme.MUTED};")
+        self.source = QLabel("")
+        self.source.setStyleSheet(f"font-size: 12px; color: {theme.DIM};")
+        for w in (self.title, self.artist, self.source):
+            texts.addWidget(w)
         texts.addStretch(1)
         left.addLayout(texts)
         self.fav = tool_button("heart", "Add to My Collection", 18)
         self.fav.clicked.connect(self.favoriteClicked.emit)
-        left.addWidget(self.fav)
+        left.addWidget(self.fav, 0, Qt.AlignmentFlag.AlignVCenter)
+        left.addStretch(1)
         lw = QWidget()
         lw.setLayout(left)
         lw.setFixedWidth(330)
         lay.addWidget(lw)
-        # centre: transport + seek
-        mid = QVBoxLayout()
-        mid.setSpacing(4)
+        # centre: transport + seek (TIDAL keeps the bar short and centred)
+        lay.addStretch(1)
+        midw = QWidget()
+        midw.setMaximumWidth(600)
+        midw.setMinimumWidth(360)
+        mid = QVBoxLayout(midw)
+        mid.setContentsMargins(0, 0, 0, 0)
+        mid.setSpacing(2)
         tr = QHBoxLayout()
-        tr.setSpacing(14)
+        tr.setSpacing(18)
         tr.addStretch(1)
         self.shuffle = tool_button("shuffle", "Shuffle", 18, checkable=True, color=theme.MUTED, active=theme.ACCENT)
-        self.prev = tool_button("prev", "Previous", 18)
-        self.play = tool_button("play", "Play (Space)", 20, color="#000000", object_name="playButton")
-        self.play.setFixedSize(44, 44)
-        self.next = tool_button("next", "Next", 18)
+        self.prev = tool_button("prev", "Previous", 20)
+        self.play = tool_button("play", "Play (Space)", 30)
+        self.play.setFixedSize(42, 42)
+        self.next = tool_button("next", "Next", 20)
         self.repeat = tool_button("repeat", "Repeat: off", 18, color=theme.MUTED)
         for b in (self.shuffle, self.prev, self.play, self.next, self.repeat):
             tr.addWidget(b)
         tr.addStretch(1)
         mid.addLayout(tr)
         seek = QHBoxLayout()
+        seek.setSpacing(10)
         self.pos = label("0:00", "dim")
         self.dur = label("0:00", "dim")
+        for t in (self.pos, self.dur):
+            t.setMinimumWidth(36)
+        self.pos.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 4000)
         self.slider.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -456,7 +515,8 @@ class PlayerBar(QWidget):
         seek.addWidget(self.slider, 1)
         seek.addWidget(self.dur)
         mid.addLayout(seek)
-        lay.addLayout(mid, 1)
+        lay.addWidget(midw, 3)
+        lay.addStretch(1)
         # right: tools
         right = QHBoxLayout()
         right.setSpacing(4)
@@ -491,7 +551,7 @@ class PlayerBar(QWidget):
         self.queue_btn.toggled.connect(self.queueToggled.emit)
         self.lyrics_btn.clicked.connect(lambda: self.nowPlaying.emit("lyrics"))
         self.eq_btn.clicked.connect(self.eqClicked.emit)
-        self.out_btn.clicked.connect(self.outputClicked.emit)
+        self.out_btn.clicked.connect(self.deviceMenu.emit)
         self.vol_btn.clicked.connect(lambda: self.volume.setValue(0 if self.volume.value() else 100))
         self.volume.valueChanged.connect(self._volume)
         self.slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
@@ -516,18 +576,22 @@ class PlayerBar(QWidget):
             self._pos_base = (pos, time.monotonic()) if self._pos_base is not None else None
             self.seekTo.emit(pos)
 
-    def set_track(self, t: TrackRef | None, favorite: bool) -> None:
+    def set_track(self, t: TrackRef | None, favorite: bool, context: str = "") -> None:
         self._track = t
-        self.title.setText(_elide(QFontMetrics(self.title.font()), t.title, 210) if t else "")
-        self.artist.setText(_elide(QFontMetrics(self.artist.font()), t.artist, 210) if t else "")
+        width = 200
+        self.title.setText(_elide(QFontMetrics(self.title.font()), t.title, width) if t else "")
+        self.artist.setText(_elide(QFontMetrics(self.artist.font()), t.artist, width) if t else "")
+        self.source.setText(_elide(QFontMetrics(self.source.font()), f"♫ {context}", width)
+                            if t and context else "")
+        self.source.setVisible(bool(t and context))
         self.title.setToolTip(t.display if t else "")
         self.set_favorite(favorite)
         self._cover()
 
     def _cover(self) -> None:
         t = self._track
-        pm = images.get_loader().get(images_sized(t.cover, 160), 60, 4) if t and t.cover else None
-        self.cover.setPixmap(pm or images.placeholder(60, "note", 4))
+        pm = images.get_loader().get(images_sized(t.cover, 160), 52, 3) if t and t.cover else None
+        self.cover.setPixmap(pm or images.placeholder(52, "note", 3))
 
     def set_favorite(self, fav: bool) -> None:
         self.fav.setIcon(icons.icon("heart_filled" if fav else "heart", theme.TEXT if fav else theme.MUTED, 18))
@@ -554,7 +618,7 @@ class PlayerBar(QWidget):
 
     def update_status(self, st: EngineStatus) -> None:
         playing = st.loaded and not st.paused
-        self.play.setIcon(icons.icon("pause" if playing else "play", "#000000", 20))
+        self.play.setIcon(icons.icon("pause" if playing else "play", "#ffffff", 30))
         self.play.setToolTip("Pause (Space)" if playing else "Play (Space)")
         self._duration = st.duration
         self.dur.setText(fmt_time(st.duration or 0))
@@ -588,14 +652,15 @@ class PlayerBar(QWidget):
         info = st.stream_info
         src = st.source.samplerate or (info.sample_rate if info else None)
         if not st.loaded and st.rate is not RateVerdict.BLOCKED:
-            text, state = "IDLE", "idle"
+            text, state = "Idle", "idle"
         else:
             bits = info.bit_depth if info and info.bit_depth and not info.lossy else None
             rate = f"{src / 1000:g} kHz" if src else "—"
-            text = (f"{bits}-BIT {rate}" if bits else (f"AAC {rate}" if info and info.lossy else rate))
+            rate = rate.replace(" kHz", "kHz")
+            text = (f"{bits}-bit {rate}" if bits else (f"AAC {rate}" if info and info.lossy else rate))
             if st.rate is RateVerdict.BLOCKED or st.exclusive in (ExclusiveState.FAILED, ExclusiveState.SHARED):
                 state = "bad"
-                text = "BLOCKED " + text if st.rate is RateVerdict.BLOCKED else text
+                text = "Blocked " + text if st.rate is RateVerdict.BLOCKED else text
             elif (st.rate is RateVerdict.RESAMPLED or st.exclusive is ExclusiveState.NOT_REQUESTED
                   or st.exclusive is ExclusiveState.UNCONFIRMED):
                 state = "warn"

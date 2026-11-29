@@ -14,7 +14,11 @@ log = logging.getLogger(__name__)
 
 
 def default_ao() -> str:
-    return "wasapi" if sys.platform == "win32" else "null"
+    if sys.platform == "win32":
+        return "wasapi"
+    if sys.platform == "darwin":
+        return "coreaudio"          # exclusive (hog mode) via mpv's coreaudio_exclusive
+    return "null"
 
 
 def build_controller(ao: str):

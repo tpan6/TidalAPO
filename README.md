@@ -23,6 +23,8 @@ Your Equalizer APO installation and Windows settings are never modified.
 | TIDAL login / search / album / playlist / streaming | **Implemented and tested with mocks only.** Live access could not be verified: this build environment's network policy blocks TIDAL hosts, and login needs your browser. Run checklist part B. |
 | GUI (PySide6) | **Done.** Dark, TIDAL-style layout: sidebar (Home, Mixes & Radio, Playlists with your folders, Albums, Tracks, Artists, Local files, Equalizer, Output, Account), back/forward + search, playlist/album/artist pages, play queue panel (history, "playing from", next up), player bar (shuffle/repeat, heart, volume, quality badge), Now Playing with synced lyrics, similar tracks and the signal path. Tested offscreen with libmpv and checked against a real library. |
 | Portable Windows build | **Done.** PyInstaller + pinned, hash-verified libmpv and Vulkan loader. Built on a GitHub Windows Server 2022 runner where the frozen `TidalAPO-cli self-test` passes (libmpv loads, EQ + rate following through libmpv, Credential Manager backend, WASAPI COM probe); downloadable as the `TidalAPO-portable-win64` CI artifact. |
+| EQ editors | **Done.** Per output device: draggable parametric EQ (peak / shelves / passes on a response graph, wheel or pinch for Q), 10-band and 31-band graphic EQs, or a preset from the library. Each DAC keeps its own EQ; switching devices switches it (an unconfigured device plays without EQ). |
+| macOS (Apple Silicon) | **Implemented, NOT tested on a Mac** (built on Windows). CoreAudio exclusive output (hog mode, the DAC follows each track's rate), Keychain token storage, `TidalAPO.app` build (`packaging/build_macos.sh`, CI job on GitHub's `macos-14` runners). |
 | DSD | Not supported (stereo PCM only). |
 
 Details: [docs/FEASIBILITY.md](docs/FEASIBILITY.md) · [docs/TESTING.md](docs/TESTING.md) ·
@@ -55,6 +57,22 @@ FFmpeg N-128264) plus the Khronos/LunarG Vulkan loader 1.4.357.0 that `libmpv-2.
 (present on PCs with a GPU driver, missing on VMs/CI), verifies every archive and DLL against pinned
 SHA-256 values and places them in `libmpv\`. It needs `tar.exe` (built into Windows 10/11) or 7-Zip.
 
+## macOS (Apple Silicon)
+
+Not yet tested on a Mac. From source (Terminal):
+
+```bash
+brew install mpv python@3.12
+python3.12 -m venv .venv && . .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m tidalapo
+```
+
+App bundle: `bash packaging/build_macos.sh` produces `dist/TidalAPO.app` (libmpv bundled) and
+`dist/TidalAPO-macos-arm64.zip`; CI builds the same zip on every push (artifact `TidalAPO-macos-arm64`). The app is
+not notarized: the first time, right-click it and choose *Open*. Output uses CoreAudio; with *Exclusive mode* on,
+mpv takes the DAC in hog mode and switches it to each track's sample rate.
+
 ## Portable build
 
 ```bash
@@ -72,7 +90,14 @@ Console tools are in the same folder: `TidalAPO-cli.exe self-test | devices | pr
    WASAPI" (from mpv's WASAPI negotiation log), and the sample-rate check (MATCHED / RESAMPLED / BLOCKED).
    The badge at the bottom right of the player bar shows the same at a glance (amber = resampled or
    shared mode, red = blocked) and opens this page.
-2. **Equalizer** (sidebar): *Import APO preset...* (e.g. an AutoEq `ParametricEQ.txt` or a Peace preset). The original
+   The **headphones button** in the player bar switches the output device in one click (with each device's EQ
+   shown); the full Output page is still there for details.
+2. **Equalizer** (sidebar) - one EQ per output device, four modes:
+   *Parametric* (drag points on the curve: left/right = frequency, up/down = gain; scroll, Ctrl+scroll or pinch =
+   width/Q; double-click to add a peak; right-click for shelf / pass / remove; the table edits the same filters),
+   *10-band* and *31-band* graphic EQs (sliders or drag the curve), and *Preset library*. *Auto preamp* removes
+   clipping headroom problems; *Save as preset...* writes any of them as Equalizer APO text.
+   *Preset library*: *Import APO preset...* (e.g. an AutoEq `ParametricEQ.txt` or a Peace preset). The original
    file is only read; a copy goes to `%APPDATA%\TidalAPO\presets`. Edit the preamp, toggle filters,
    bypass, *Save as...*. The headroom line warns if preamp + filters can exceed 0 dBFS; the post-EQ
    peak readout flags real clipping. EQ-processed audio is never labelled bit-perfect.
