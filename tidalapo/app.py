@@ -37,6 +37,43 @@ def build_controller(ao: str):
     return Controller(ao, settings, engine_factory, tidal)
 
 
+def style_app(app, online_images: bool = True) -> None:
+    """Dark Fusion style + TidalAPO theme + the cover-art loader (disk-cached)."""
+    from PySide6.QtGui import QColor, QPalette
+
+    from tidalapo.paths import cache_dir
+    from tidalapo.ui import images, theme
+
+    app.setStyle("Fusion")
+    pal = QPalette()
+    for role, colour in ((QPalette.ColorRole.Window, theme.BG), (QPalette.ColorRole.Base, theme.BG),
+                         (QPalette.ColorRole.AlternateBase, theme.ELEVATED), (QPalette.ColorRole.Button, theme.ELEVATED),
+                         (QPalette.ColorRole.Text, theme.TEXT), (QPalette.ColorRole.WindowText, theme.TEXT),
+                         (QPalette.ColorRole.ButtonText, theme.TEXT), (QPalette.ColorRole.Highlight, theme.ACCENT),
+                         (QPalette.ColorRole.HighlightedText, "#000000"), (QPalette.ColorRole.Link, theme.ACCENT),
+                         (QPalette.ColorRole.ToolTipBase, theme.ELEVATED), (QPalette.ColorRole.ToolTipText, theme.TEXT),
+                         (QPalette.ColorRole.PlaceholderText, theme.DIM)):
+        pal.setColor(role, QColor(colour))
+    app.setPalette(pal)
+    theme.apply(app)
+    images.install(images.ImageLoader(cache_dir() / "images", offline=not online_images))
+    from tidalapo.ui import icons
+
+    app.setWindowIcon(icons.app_icon())
+
+
+def set_windows_app_id() -> None:
+    """Own taskbar identity (icon + grouping) instead of python's when started via pythonw."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TidalAPO.Player")
+    except Exception:  # pragma: no cover - cosmetic only
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tidalapo", description="TidalAPO music player")
     ap.add_argument("--ao", default=default_ao(), help="mpv audio output (default: wasapi on Windows)")
@@ -48,8 +85,10 @@ def main(argv: list[str] | None = None) -> int:
 
     from PySide6.QtWidgets import QApplication, QMessageBox
 
+    set_windows_app_id()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("TidalAPO")
+    style_app(app)
     try:
         controller = build_controller(args.ao)
     except Exception as exc:

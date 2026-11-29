@@ -294,11 +294,160 @@ def test_rotating_session_keeps_new_refresh_token():
         s.token_refresh("RT2")
 
 
+class _Json:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+def _v2_item(kind, ident, name, **data):
+    if kind == "FOLDER":
+        return {"itemType": "FOLDER", "name": name, "data": {"id": ident, "totalNumberOfItems": data.get("n", 0)}}
+    return {"itemType": "PLAYLIST", "name": name, "data": {"uuid": ident, "title": name, "numberOfTracks": data.get("n", 1),
+                                                           "duration": 60, "squareImage": "aa-bb", "creator": {"id": 42}}}
+
+
+def test_library_root_follows_the_cursor_and_needs_no_per_playlist_requests():
+    sess = FakeSession()
+    sess.config.api_v2_location = "https://api.example/v2/"
+    sess.user = SimpleNamespace(id=42)
+    pages = {None: {"items": [_v2_item("FOLDER", "f1", "Chill", n=3), _v2_item("PLAYLIST", "p1", "Mine", n=5)],
+                    "totalNumberOfItems": 3, "cursor": "C2"},
+             "C2": {"items": [_v2_item("PLAYLIST", "p2", "More")], "totalNumberOfItems": 3, "cursor": None}}
+    calls = []
+
+    def request(method, path, base_url=None, params=None):
+        calls.append((path, dict(params)))
+        return _Json(pages[params.get("cursor")])
+
+    sess.request = SimpleNamespace(request=request)
+    prov, *_ = logged_in_provider(session=sess)
+    folders, playlists = prov.library_root()
+    assert [f.title for f in folders] == ["Chill"] and folders[0].num_items == 3
+    assert [(p.title, p.owner, p.num_tracks) for p in playlists] == [("Mine", "Me", 5), ("More", "Me", 1)]
+    assert playlists[0].cover == "https://resources.tidal.com/images/aa/bb/320x320.jpg"
+    assert len(calls) == 2 and calls[1][1]["cursor"] == "C2" and "offset" not in calls[1][1]
+    prov.library_root()
+    assert len(calls) == 2            # cached
+    prov.invalidate_cache()
+    prov.library_root()
+    assert len(calls) == 4
+
+
+def test_favorite_tracks_pages_in_parallel_and_feeds_the_heart_ids():
+    sess = FakeSession()
+    tracks = [FakeTrack(tid=i) for i in range(1, 251)]
+    asked = []
+
+    def fav_tracks(limit, offset, order=None, order_direction=None):
+        asked.append((limit, offset))
+        return tracks[offset:offset + limit]
+
+    sess.user = SimpleNamespace(id=1, favorites=SimpleNamespace(get_tracks_count=lambda: 250, tracks=fav_tracks))
+    prov, *_ = logged_in_provider(session=sess)
+    refs = prov.favorite_tracks()
+    assert [r.id for r in refs] == [str(i) for i in range(1, 251)]
+    assert asked == [(1000, 0)]
+    assert prov.favorite_track_ids() == {str(i) for i in range(1, 251)}
+
+
+def test_parse_lrc():
+    from tidalapo.providers.base import parse_lrc
+
+    assert parse_lrc("[00:18.42] first\n[01:02.5]second\nnoise\n[00:01.00] ") == [
+        (1.0, ""), (18.42, "first"), (62.5, "second")]
+
+
+def test_parallel_refresh_uses_the_rotated_token_once():
+    s = RotatingTokenSession(tidalapi.Config())
+    posts = []
+    s.request_session = SimpleNamespace(post=lambda url, params: (posts.append(params["refresh_token"]) or
+                                                                  _Resp(200, {"access_token": "AT2", "expires_in": 60,
+                                                                              "token_type": "Bearer",
+                                                                              "refresh_token": "RT2"})))
+    s.refresh_token = "RT1"
+    assert s.token_refresh("RT1")          # first failing request refreshes
+    assert s.token_refresh("RT1")          # a parallel request that also saw RT1: no second refresh
+    assert posts == ["RT1"] and s.refresh_token == "RT2"
+
+
+def _snap(**over):
+    base = {"root": ("f1",), "playlists": {"p1": ("Mix", 3, "t1")}, "tracks": (10, "99"), "albums": 5,
+            "artists": 7, "mixes": ("m1",)}
+    base.update(over)
+    return base
+
+
+def test_sync_reports_what_changed_and_drops_those_caches():
+    prov, *_ = logged_in_provider()
+    snaps = iter([_snap(), _snap(), _snap(playlists={"p1": ("Mix", 4, "t2")}, tracks=(11, "100"))])
+    prov._snapshot = lambda: next(snaps)
+    assert prov.sync_changes() == set()                 # first call: baseline only
+    assert prov.sync_changes() == set()                 # nothing changed
+    prov._cache.update({"fav_tracks": (0, []), "playlist:p1": (0, None), "fav_albums": (0, [])})
+    assert prov.sync_changes() == {"playlist:p1", "tracks"}
+    assert "fav_tracks" not in prov._cache and "playlist:p1" not in prov._cache and "fav_albums" in prov._cache
+
+
+def test_remove_from_playlist_checks_the_position_first():
+    prov, *_ = logged_in_provider()
+
+    class FakeUserPlaylist:
+        num_tracks = 3
+        removed: list = []
+
+        def tracks(self, limit=None, offset=0):
+            ids = [7, 8, 9]
+            return [SimpleNamespace(id=i) for i in ids[offset:offset + (limit or 3)]]
+
+        def remove_by_indices(self, indices):
+            self.removed.append(list(indices))
+            return True
+
+    pl = FakeUserPlaylist()
+    prov._user_playlist = lambda pid: pl
+    prov.remove_from_playlist("p", "8", 1)               # position still holds track 8
+    prov.remove_from_playlist("p", "9", 0)               # moved meanwhile: found at index 2
+    assert pl.removed == [[1], [2]]
+    with pytest.raises(ProviderError):
+        prov.remove_from_playlist("p", "42", 0)
+
+
+def test_artist_without_picture_uses_top_track_cover(monkeypatch):
+    from tidalapo.providers.base import ArtistRef
+
+    class FakeArtist:
+        def __init__(self, session, artist_id):
+            self.id = artist_id
+
+        def get_top_tracks(self, limit=None):
+            return [SimpleNamespace(album=SimpleNamespace(cover="cc-dd"))]
+
+    monkeypatch.setattr(tidalapi.artist, "Artist", FakeArtist)
+    prov, *_ = logged_in_provider()
+    out = prov._with_pictures([ArtistRef("tidal", "1", "No pic"), ArtistRef("tidal", "2", "Has", picture="x")])
+    assert out[0].picture == "https://resources.tidal.com/images/cc/dd/320x320.jpg" and out[1].picture == "x"
+
+
 def test_tidalapi_api_surface_used_by_provider_exists():
     """Guards against inventing API methods: everything the provider calls exists in the pinned tidalapi."""
     for name in ("login_oauth", "pkce_login_url", "pkce_get_auth_token", "process_auth_token", "load_oauth_session",
-                 "check_login", "search", "album", "playlist", "track", "token_refresh"):
+                 "check_login", "search", "album", "playlist", "track", "token_refresh", "home", "mix", "artist"):
         assert callable(getattr(tidalapi.Session, name)), name
+    for name in ("tracks", "albums", "artists", "mixes", "get_tracks_count", "get_albums_count", "get_artists_count",
+                 "add_track", "remove_track"):
+        assert callable(getattr(tidalapi.user.Favorites, name)), name
+    for name in ("lyrics", "get_track_radio"):
+        assert callable(getattr(tidalapi.media.Track, name)), name
+    for name in ("get_top_tracks", "get_albums", "get_ep_singles", "get_other", "get_similar", "get_bio"):
+        assert callable(getattr(tidalapi.artist.Artist, name)), name
+    for name in ("add_album", "remove_album", "add_artist", "remove_artist", "add_playlist", "remove_playlist"):
+        assert callable(getattr(tidalapi.user.Favorites, name)), name
+    for name in ("add", "remove_by_indices"):
+        assert callable(getattr(tidalapi.playlist.UserPlaylist, name)), name
+    assert callable(tidalapi.user.LoggedInUser.create_playlist) and callable(tidalapi.album.Album.similar)
     for name in ("get_stream",):
         assert callable(getattr(tidalapi.media.Track, name))
     for name in ("get_stream_manifest", "get_manifest_data"):

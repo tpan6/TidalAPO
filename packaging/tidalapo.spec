@@ -49,13 +49,16 @@ a_cli = analysis("launch_cli.py")
 pyz_gui = PYZ(a_gui.pure)  # noqa: F821
 pyz_cli = PYZ(a_cli.pure)  # noqa: F821
 
+ICON = ROOT / "packaging" / "tidalapo.ico"   # python packaging/make_icon.py
+ICON_ARG = {"icon": str(ICON)} if ICON.is_file() else {}
+
 exe_gui = EXE(  # noqa: F821
     pyz_gui, a_gui.scripts, [], exclude_binaries=True, name="TidalAPO",
-    console=False, upx=False, disable_windowed_traceback=False,
+    console=False, upx=False, disable_windowed_traceback=False, **ICON_ARG,
 )
 exe_cli = EXE(  # noqa: F821
     pyz_cli, a_cli.scripts, [], exclude_binaries=True, name="TidalAPO-cli",
-    console=True, upx=False,
+    console=True, upx=False, **ICON_ARG,
 )
 coll = COLLECT(  # noqa: F821
     exe_gui, a_gui.binaries, a_gui.datas,

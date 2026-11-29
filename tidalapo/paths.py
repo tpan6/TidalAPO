@@ -37,6 +37,19 @@ def settings_path() -> Path:
     return data_dir() / "settings.json"
 
 
+def cache_dir() -> Path:
+    """Disposable cache (cover art). Local, not roaming, on Windows."""
+    override = os.environ.get("TIDALAPO_CACHE_DIR")
+    if override:
+        base = Path(override)
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / APP_NAME / "cache"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / APP_NAME.lower()
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
 def default_apo_config_dir() -> Path | None:
     """Where Equalizer APO usually keeps presets - only used as the import dialog's start folder."""
     if sys.platform != "win32":

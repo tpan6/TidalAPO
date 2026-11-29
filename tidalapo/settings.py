@@ -24,6 +24,9 @@ class AppSettings:
     eq_enabled: bool = True
     eq_preset: str | None = None
     tidal_quality: str = "HI_RES_LOSSLESS"
+    shuffle: bool = False
+    repeat: str = "off"            # "off" | "all" | "one"
+    queue_visible: bool = True
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppSettings":
@@ -40,6 +43,8 @@ class AppSettings:
         if s.gapless not in ("no", "weak"):
             s.gapless = "no"  # never allow gapless=yes (it would hold the first track's rate)
         s.volume = min(100.0, max(0.0, float(s.volume)))
+        if s.repeat not in ("off", "all", "one"):
+            s.repeat = "off"
         return s
 
     def save(self, path: Path | None = None) -> None:

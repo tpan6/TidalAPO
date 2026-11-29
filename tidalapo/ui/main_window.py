@@ -1,28 +1,25 @@
-"""Main window."""
+"""Main window: sidebar + pages + play queue + player bar."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from typing import Any, Callable
+
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QImage, QKeySequence
 from PySide6.QtWidgets import (
-    QComboBox,
+    QApplication,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QSlider,
-    QSplitter,
-    QTabWidget,
-    QTreeWidget,
-    QTreeWidgetItem,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -30,29 +27,50 @@ from PySide6.QtWidgets import (
 from tidalapo import __version__
 from tidalapo.audio.engine import EngineStatus
 from tidalapo.eq import ApoImportError
-from tidalapo.paths import default_apo_config_dir
-from tidalapo.providers.base import AuthState, LoginChallenge, SearchResults
+from tidalapo.paths import data_dir, default_apo_config_dir
+from tidalapo.providers.base import (
+    AlbumRef,
+    ArtistRef,
+    AuthState,
+    FolderRef,
+    LoginChallenge,
+    MixRef,
+    PlaylistRef,
+    TrackRef,
+)
 from tidalapo.tools.signals import write_rate_set
 
+from . import icons, images, theme
+from .chrome import PlayerBar, QueuePanel, Sidebar, TopBar
 from .controller import Controller
 from .eq_panel import EqPanel
 from .output_panel import OutputPanel, TextDialog, format_device_caps
+from .pages import (
+    AccountPage,
+    AlbumByIdPage,
+    ArtistByIdPage,
+    ArtistPage,
+    CardsPage,
+    CollectionTracksPage,
+    EqualizerPage,
+    HomePage,
+    LocalFilesPage,
+    NowPlayingPage,
+    OutputPage,
+    Page,
+    SearchPage,
+    TrackListPage,
+)
+from .widgets import CardView, TrackTable, fmt_time
 
-ROLE = Qt.ItemDataRole.UserRole
-
-
-def fmt_time(seconds: float | None) -> str:
-    if seconds is None:
-        return "--:--"
-    s = int(seconds)
-    return f"{s // 60}:{s % 60:02d}"
+__all__ = ["MainWindow", "fmt_time"]
 
 
 class DeviceLoginDialog(QDialog):
     def __init__(self, challenge: LoginChallenge, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("TIDAL login (browser)")
-        url = QLabel(f'<a href="{challenge.url}">{challenge.url}</a>')
+        url = QLabel(f'<a href="{challenge.url}" style="color:{theme.ACCENT}">{challenge.url}</a>')
         url.setOpenExternalLinks(True)
         url.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         info = QLabel(challenge.instructions)
@@ -89,229 +107,201 @@ class PkceDialog(QDialog):
         lay.addWidget(buttons)
 
 
+SIDEBAR_KEYS = {"home", "mixes", "playlists", "albums", "tracks", "artists", "local", "eq", "output", "account"}
+
+
+def _flatten(library: tuple[list, list]) -> list:
+    folders, playlists = library
+    return [*folders, *playlists]
+
+
+def _playlists_changed(changes: set[str]) -> bool:
+    return "library" in changes or any(c.startswith("playlist:") for c in changes)
+
+
 class MainWindow(QMainWindow):
+    MAX_CACHED_PAGES = 16
+
     def __init__(self, controller: Controller) -> None:
         super().__init__()
         self.c = controller
+        app = QApplication.instance()
+        if app is not None and not app.styleSheet():
+            app.setStyleSheet(theme.STYLE)
         self.setWindowTitle(f"TidalAPO {__version__}")
-        self.resize(1360, 900)
-        self._seeking = False
+        self.setWindowIcon(icons.app_icon())
+        self.resize(1520, 960)
         self._login_dialog: DeviceLoginDialog | None = None
+        self._avatar_url: str | None = None
+        self.output_panel = OutputPanel(controller.ao)
+        self.eq_panel = EqPanel()
 
-        # --- TIDAL bar
-        self.account = QLabel("TIDAL: not logged in")
-        self.login_btn = QPushButton("Log in (browser)")
-        self.login_btn.setToolTip("Device-code login in your browser. Such sessions have been observed to receive "
-                                  "lossy AAC only - use 'Log in for Hi-Res (PKCE)' for FLAC and Hi-Res.")
-        self.pkce_btn = QPushButton("Log in for Hi-Res (PKCE)")
-        self.pkce_btn.setToolTip("Browser login; you paste the redirect address back. Needed for 24-bit streams.")
-        self.logout_btn = QPushButton("Log out")
-        self.quality = QComboBox()
-        self.quality.addItems(["HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW"])
-        self.quality.setCurrentText(controller.settings.tidal_quality)
-        unofficial = QLabel("Unofficial TIDAL integration (tidalapi)")
-        unofficial.setStyleSheet("color: #9a6700;")
-        unofficial.setToolTip("Uses TIDAL's private API through tidalapi. Not endorsed by TIDAL; may break at any time.")
-        bar = QHBoxLayout()
-        for w in (self.account, unofficial):
-            bar.addWidget(w)
-        bar.addStretch(1)
-        bar.addWidget(QLabel("Quality:"))
-        for w in (self.quality, self.login_btn, self.pkce_btn, self.logout_btn):
-            bar.addWidget(w)
-
-        # --- left: search + local
-        self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search TIDAL (artist, album, track)")
-        self.search_btn = QPushButton("Search")
-        self.myplaylists_btn = QPushButton("My playlists")
-        self.res_tracks = self._tree(["Title", "Artist", "Album", "Length", "Quality"])
-        self.res_albums = self._tree(["Album", "Artist", "Year", "Tracks"])
-        self.res_playlists = self._tree(["Playlist", "Owner", "Tracks"])
-        results = QTabWidget()
-        results.addTab(self.res_tracks, "Tracks")
-        results.addTab(self.res_albums, "Albums")
-        results.addTab(self.res_playlists, "Playlists")
-        self.add_sel_btn = QPushButton("Add selected to queue")
-        self.play_sel_btn = QPushButton("Play selected")
-        tidal_tab = QWidget()
-        tl = QVBoxLayout(tidal_tab)
-        srow = QHBoxLayout()
-        srow.addWidget(self.search_edit, 1)
-        srow.addWidget(self.search_btn)
-        srow.addWidget(self.myplaylists_btn)
-        tl.addLayout(srow)
-        tl.addWidget(results, 1)
-        brow = QHBoxLayout()
-        brow.addWidget(self.add_sel_btn)
-        brow.addWidget(self.play_sel_btn)
-        brow.addStretch(1)
-        tl.addLayout(brow)
-        self.results = results
-
-        local_tab = QWidget()
-        ll = QVBoxLayout(local_tab)
-        self.add_files_btn = QPushButton("Add files...")
-        self.add_folder_btn = QPushButton("Add folder...")
-        self.tones_btn = QPushButton("Create test tones (44.1-192 kHz)...")
-        for w in (self.add_files_btn, self.add_folder_btn, self.tones_btn):
-            ll.addWidget(w)
-        hint = QLabel("Local files are for testing the exclusive output, rate switching and EQ without TIDAL. "
-                      "The test tones use a different pitch per sample rate so every rate change is audible.")
-        hint.setWordWrap(True)
-        ll.addWidget(hint)
-        ll.addStretch(1)
-        left = QTabWidget()
-        left.addTab(tidal_tab, "TIDAL")
-        left.addTab(local_tab, "Local files")
-
-        # --- right: queue
-        self.queue_list = QListWidget()
-        self.queue_list.setAlternatingRowColors(True)
-        self.q_remove = QPushButton("Remove")
-        self.q_up = QPushButton("Up")
-        self.q_down = QPushButton("Down")
-        self.q_clear = QPushButton("Clear")
-        qw = QWidget()
-        ql = QVBoxLayout(qw)
-        ql.addWidget(QLabel("Queue"))
-        ql.addWidget(self.queue_list, 1)
-        qb = QHBoxLayout()
-        for w in (self.q_remove, self.q_up, self.q_down, self.q_clear):
-            qb.addWidget(w)
-        ql.addLayout(qb)
-        split = QSplitter()
-        split.addWidget(left)
-        split.addWidget(qw)
-        split.setSizes([800, 500])
-
-        # --- transport
-        self.prev_btn = QPushButton("Prev")
-        self.play_btn = QPushButton("Play")
-        self.next_btn = QPushButton("Next")
-        self.stop_btn = QPushButton("Stop")
-        self.now_playing = QLabel("-")
-        self.pos_label = QLabel("--:--")
-        self.dur_label = QLabel("--:--")
-        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
-        self.seek_slider.setRange(0, 1000)
-        self.volume = QSlider(Qt.Orientation.Horizontal)
-        self.volume.setRange(0, 100)
-        self.volume.setValue(int(controller.settings.volume))
-        self.volume.setMaximumWidth(140)
-        self.volume.setToolTip("Software volume (mpv). Below 100 % it is an additional processing step.")
-        tr = QHBoxLayout()
-        for w in (self.prev_btn, self.play_btn, self.next_btn, self.stop_btn):
-            tr.addWidget(w)
-        tr.addWidget(self.pos_label)
-        tr.addWidget(self.seek_slider, 1)
-        tr.addWidget(self.dur_label)
-        tr.addWidget(QLabel("Volume"))
-        tr.addWidget(self.volume)
-
-        # --- banner, output + eq
+        # chrome
+        self.sidebar = Sidebar()
+        self.topbar = TopBar()
+        self.search_edit = self.topbar.edit
+        self.queue_panel = QueuePanel()
+        self.player = PlayerBar(int(controller.settings.volume))
         self.banner = QLabel()
         self.banner.setWordWrap(True)
         self.banner.setVisible(False)
+        self.banner.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._banner_source: str | None = None   # "status" | "message" | None
         self._banner_title: str | None = None    # track playing when a message banner appeared
-        self.banner.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.output_panel = OutputPanel(controller.ao)
-        self.eq_panel = EqPanel()
-        lower = QSplitter()
-        lower.addWidget(self.output_panel)
-        lower.addWidget(self.eq_panel)
-        lower.setSizes([560, 800])
+        self.toast = QLabel(self)
+        self.toast.setStyleSheet(f"background:{theme.ELEVATED}; color:{theme.TEXT}; border-radius:8px; "
+                                 f"padding:9px 16px; border: 1px solid {theme.BORDER};")
+        self.toast.setVisible(False)
+        self._toast_fx = QGraphicsOpacityEffect(self.toast)
+        self.toast.setGraphicsEffect(self._toast_fx)
+        self._toast_anim = QPropertyAnimation(self._toast_fx, b"opacity", self)
+        self._toast_anim.setDuration(220)
+        self._toast_anim.finished.connect(self._toast_faded)
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(lambda: self._fade_toast(False))
 
-        central = QWidget()
-        cl = QVBoxLayout(central)
-        cl.addLayout(bar)
-        vsplit = QSplitter(Qt.Orientation.Vertical)
-        vsplit.addWidget(split)
-        vsplit.addWidget(lower)
-        vsplit.setSizes([420, 420])
-        cl.addWidget(vsplit, 1)
-        cl.addWidget(self.now_playing)
-        cl.addLayout(tr)
+        # pages
+        self.stack = QStackedWidget()
+        self.pages: dict[str, Page] = {}
+        self._lru: list[str] = []
+        self._history: list[tuple[str, Callable[[], Page]]] = []
+        self._hpos = -1
+        self.now_page = NowPlayingPage(self)
+        self.account_page = AccountPage(self)      # creates login_btn, pkce_btn, logout_btn, account, quality...
+        self.local_page = LocalFilesPage(self)     # creates add_files_btn, add_folder_btn, tones_btn
+        self.eq_page = EqualizerPage(self)
+        self.output_page = OutputPage(self)
+        self._persistent = {"now": self.now_page, "account": self.account_page, "local": self.local_page,
+                            "eq": self.eq_page, "output": self.output_page}
+        for key, page in self._persistent.items():
+            page.key = key
+            self.pages[key] = page
+            self.stack.addWidget(page)
+
+        center = QWidget()
+        cl = QVBoxLayout(center)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self.topbar)
         cl.addWidget(self.banner)
-        self.setCentralWidget(central)
-        self.busy_label = QLabel("")
-        self.statusBar().addPermanentWidget(self.busy_label)
-        diag = QPushButton("Diagnostics...")
-        diag.clicked.connect(self._show_diagnostics)
-        self.statusBar().addPermanentWidget(diag)
+        cl.addWidget(self.stack, 1)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.sidebar)
+        body.addWidget(center, 1)
+        body.addWidget(self.queue_panel)
+        root = QWidget()
+        rl = QVBoxLayout(root)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        rl.addLayout(body, 1)
+        rl.addWidget(self.player)
+        self.setCentralWidget(root)
 
-        play_action = QAction(self)
-        play_action.setShortcut(QKeySequence(Qt.Key.Key_Space))
-        play_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
-        play_action.triggered.connect(self._space)
-        self.addAction(play_action)
+        self._shortcut(QKeySequence(Qt.Key.Key_Space), self._space)
+        self._shortcut(QKeySequence("Ctrl+F"), lambda: (self.search_edit.setFocus(), self.search_edit.selectAll()))
+        self._shortcut(QKeySequence("Alt+Left"), self.back)
+        self._shortcut(QKeySequence("Alt+Right"), self.forward)
+        self._shortcut(QKeySequence("Ctrl+Right"), self._unless_typing(lambda: self.c.next(),
+                                                                       lambda e: e.cursorWordForward(False)))
+        self._shortcut(QKeySequence("Ctrl+Left"), self._unless_typing(self.c.previous,
+                                                                      lambda e: e.cursorWordBackward(False)))
 
         self._connect()
         self.output_panel.set_requested(controller.settings.exclusive, controller.settings.allow_resampling)
         self.output_panel.set_devices(controller.devices or controller.engine.devices(), controller.settings.device)
         self.eq_panel.set_presets(controller.presets.names(), controller.preset.name if controller.preset else None)
-        self.eq_panel.set_preset(controller.preset, controller.settings.eq_enabled and controller.preset is not None)
+        enabled = controller.settings.eq_enabled and controller.preset is not None
+        self.eq_panel.set_preset(controller.preset, enabled)
+        self.player.set_eq(enabled, controller.preset.name if controller.preset else None)
+        self.player.set_modes(controller.queue.shuffled, controller.queue.repeat_mode)
+        self._set_queue_visible(controller.settings.queue_visible, animate=False)
+        self.sidebar.set_library(*controller.library)
+        self._refresh_avatar()
         self._on_status(controller.last_status)
         self._on_auth(controller.tidal.auth_state().value, controller.tidal.account_summary())
+        self._on_queue()
+        self.go("home")
         QTimer.singleShot(0, controller.restore_tidal)
 
-    @staticmethod
-    def _tree(headers: list[str]) -> QTreeWidget:
-        t = QTreeWidget()
-        t.setHeaderLabels(headers)
-        t.setRootIsDecorated(False)
-        t.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
-        t.setAlternatingRowColors(True)
-        return t
+    def _unless_typing(self, fn: Callable[[], Any], in_text: Callable[[QLineEdit], Any]) -> Callable[[], None]:
+        """Run *fn*, except while a text box has focus: there the key keeps its usual meaning (*in_text*)."""
+        def run() -> None:
+            w = self.focusWidget()
+            if isinstance(w, QLineEdit):
+                in_text(w)
+            else:
+                fn()
+        return run
+
+    def _shortcut(self, seq: QKeySequence, fn: Callable[[], Any]) -> None:
+        a = QAction(self)
+        a.setShortcut(seq)
+        a.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        a.triggered.connect(fn)
+        self.addAction(a)
 
     # ---------------------------------------------------------------- wiring
     def _connect(self) -> None:
         c = self.c
         c.statusChanged.connect(self._on_status)
         c.devicesChanged.connect(lambda d: self.output_panel.set_devices(d, c.settings.device))
-        c.queueChanged.connect(self._refresh_queue)
-        c.currentChanged.connect(lambda _: self._refresh_queue())
+        c.queueChanged.connect(self._on_queue)
+        c.currentChanged.connect(lambda _i: self._on_queue())
         c.message.connect(self._on_message)
         c.authChanged.connect(self._on_auth)
         c.loginChallenge.connect(self._on_challenge)
-        c.searchFinished.connect(self._on_search)
-        c.playlistsLoaded.connect(lambda pls: self._on_search(SearchResults(playlists=pls)))
-        c.eqChanged.connect(self.eq_panel.set_preset)
+        c.eqChanged.connect(self._on_eq)
         c.presetsChanged.connect(lambda names: self.eq_panel.set_presets(names, c.preset.name if c.preset else None))
         c.deviceCapsReady.connect(lambda devs: TextDialog("Device capabilities", format_device_caps(devs), self).exec())
-        c.busy.connect(lambda on, text: self.busy_label.setText(text if on else ""))
+        c.busy.connect(lambda on, text: self.topbar.busy.setText(text if on else ""))
+        c.favoritesChanged.connect(self._on_favorites)
+        c.libraryChanged.connect(lambda lib: self.sidebar.set_library(*lib))
+        c.modesChanged.connect(self.player.set_modes)
+        c.collectionChanged.connect(self._on_collection_changed)
+        images.get_loader().loaded.connect(lambda url: url == self._avatar_url and self._refresh_avatar())
+
+        self.sidebar.navigate.connect(self.go)
+        self.sidebar.openRef.connect(self.open)
+        self.sidebar.refreshRequested.connect(lambda: c.sync(force=True))
+        self.topbar.back.connect(self.back)
+        self.topbar.forward.connect(self.forward)
+        self.topbar.search.connect(self.show_search)
+        self.topbar.account.connect(lambda: self.go("account"))
+
+        p = self.player
+        p.playPause.connect(c.toggle_play)
+        p.nextTrack.connect(lambda: c.next())
+        p.prevTrack.connect(c.previous)
+        p.shuffleToggled.connect(c.set_shuffle)
+        p.repeatClicked.connect(c.cycle_repeat)
+        p.seekTo.connect(c.seek)
+        p.volumeChanged.connect(lambda v: c.set_volume(float(v)))
+        p.favoriteClicked.connect(lambda: c.toggle_favorite(c.queue.current()))
+        p.queueToggled.connect(self._set_queue_visible)
+        p.nowPlaying.connect(self._now_playing)
+        p.outputClicked.connect(lambda: self.go("output"))
+        p.eqClicked.connect(lambda: self.go("eq"))
+
+        q = self.queue_panel
+        q.playIndex.connect(c.play_index)
+        q.removeIndex.connect(c.remove_index)
+        q.clearRequested.connect(c.clear_queue)
+        q.closeRequested.connect(lambda: self._set_queue_visible(False))
 
         self.login_btn.clicked.connect(c.login_device)
         self.pkce_btn.clicked.connect(self._pkce_login)
         self.logout_btn.clicked.connect(c.logout)
         self.quality.currentTextChanged.connect(c.set_tidal_quality)
-        self.search_btn.clicked.connect(lambda: c.search(self.search_edit.text()))
-        self.search_edit.returnPressed.connect(lambda: c.search(self.search_edit.text()))
-        self.myplaylists_btn.clicked.connect(c.my_playlists)
-        self.res_tracks.itemDoubleClicked.connect(lambda it, _col: c.add_tracks([it.data(0, ROLE)], play_now=True))
-        self.res_albums.itemDoubleClicked.connect(lambda it, _col: c.open_album(it.data(0, ROLE).id, play_now=True))
-        self.res_playlists.itemDoubleClicked.connect(lambda it, _col: c.open_playlist(it.data(0, ROLE).id, play_now=True))
-        self.add_sel_btn.clicked.connect(lambda: self._add_selected(False))
-        self.play_sel_btn.clicked.connect(lambda: self._add_selected(True))
-
+        self.refresh_btn.clicked.connect(self._reload_library)
+        self.diag_btn.clicked.connect(self._show_diagnostics)
+        self.avatar_btn.clicked.connect(self._choose_avatar)
+        self.avatar_reset_btn.clicked.connect(self._reset_avatar)
         self.add_files_btn.clicked.connect(self._add_files)
         self.add_folder_btn.clicked.connect(self._add_folder)
         self.tones_btn.clicked.connect(self._make_tones)
-
-        self.queue_list.itemDoubleClicked.connect(lambda it: c.play_index(self.queue_list.row(it)))
-        self.q_remove.clicked.connect(lambda: self._queue_op(c.remove_index))
-        self.q_up.clicked.connect(lambda: self._queue_move(-1))
-        self.q_down.clicked.connect(lambda: self._queue_move(1))
-        self.q_clear.clicked.connect(c.clear_queue)
-
-        self.prev_btn.clicked.connect(c.previous)
-        self.play_btn.clicked.connect(c.toggle_play)
-        self.next_btn.clicked.connect(lambda: c.next())
-        self.stop_btn.clicked.connect(c.stop)
-        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
-        self.seek_slider.sliderReleased.connect(self._seek_released)
-        self.volume.valueChanged.connect(lambda v: c.set_volume(float(v)))
 
         self.output_panel.deviceSelected.connect(lambda name: c.set_output(device=name))
         self.output_panel.exclusiveToggled.connect(lambda v: c.set_output(exclusive=v))
@@ -326,7 +316,266 @@ class MainWindow(QMainWindow):
         self.eq_panel.preampChanged.connect(c.set_preamp)
         self.eq_panel.filterToggled.connect(c.set_filter_enabled)
 
+    def wire_table(self, table: TrackTable, context: Callable[[], str]) -> None:
+        table.playRequested.connect(lambda tracks, i: self.c.play_tracks(tracks, i, context()))
+        table.queueRequested.connect(self.c.queue_tracks)
+        table.favoriteToggled.connect(self.c.toggle_favorite)
+        table.albumRequested.connect(self.open_album_id)
+        table.artistRequested.connect(self.open_artist_id)
+        table.addToPlaylist.connect(self._add_to_playlist)
+        table.radioRequested.connect(self.c.play_track_radio)
+        table.linkRequested.connect(self.copy_link)
+
+    def wire_cards(self, view: CardView) -> None:
+        view.opened.connect(self.open)
+        view.playRequested.connect(self.c.play_ref)
+        view.queueRequested.connect(self.c.queue_ref)
+        view.collected = self._collected
+        view.collectRequested.connect(self._toggle_collected)
+        view.linkRequested.connect(self.copy_link)
+
+    def _collected(self, ref: Any) -> bool | None:
+        if getattr(ref, "provider", "") != "tidal" or not self.c.is_logged_in:
+            return None
+        if isinstance(ref, AlbumRef):
+            return ref.id in self.c.favorite_album_ids
+        if isinstance(ref, ArtistRef):
+            return ref.id in self.c.favorite_artist_ids
+        if isinstance(ref, PlaylistRef) and not ref.editable:
+            return self.c.in_library(ref)
+        return None
+
+    def _toggle_collected(self, ref: Any) -> None:
+        if isinstance(ref, AlbumRef):
+            self.c.toggle_album_favorite(ref)
+        elif isinstance(ref, ArtistRef):
+            self.c.toggle_artist_favorite(ref)
+        elif isinstance(ref, PlaylistRef):
+            self.c.toggle_playlist_favorite(ref)
+
+    def _add_to_playlist(self, tracks: list[TrackRef], playlist: PlaylistRef | None) -> None:
+        if playlist is None:
+            title, ok = QInputDialog.getText(self, "New playlist", "Name of the new TIDAL playlist:")
+            if not ok or not title.strip():
+                return
+            self.c.add_to_playlist(tracks, None, title.strip())
+        else:
+            self.c.add_to_playlist(tracks, playlist)
+
+    def copy_link(self, ref: Any) -> None:
+        url = self.c.share_url(ref)
+        if url:
+            QApplication.clipboard().setText(url)
+            self._show_toast("Link copied to the clipboard")
+
+    def _on_collection_changed(self, changes: set[str]) -> None:
+        """Something changed in the TIDAL account (here or in another app): refresh what shows it."""
+        current = self.current_page()
+        for page in list(self.pages.values()):
+            if page.stale_on(changes):
+                if page is current:
+                    page.reload()
+                else:
+                    page._loaded = False
+
+    def changeEvent(self, e) -> None:  # noqa: N802
+        super().changeEvent(e)
+        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.c.sync()          # back in the window: pick up edits made in the TIDAL app (throttled)
+
+    # ------------------------------------------------------------ navigation
+    def current_page(self) -> Page | None:
+        w = self.stack.currentWidget()
+        return w if isinstance(w, Page) else None
+
+    def navigate(self, key: str, factory: Callable[[], Page], record: bool = True) -> Page:
+        page = self.pages.get(key)
+        if page is None:
+            page = factory()
+            page.key = key
+            self.pages[key] = page
+            self.stack.addWidget(page)
+        if key in self._lru:
+            self._lru.remove(key)
+        if key not in self._persistent:
+            self._lru.append(key)
+        if record:
+            self._history = self._history[:self._hpos + 1]
+            if not self._history or self._history[-1][0] != key:
+                self._history.append((key, factory))
+            self._hpos = len(self._history) - 1
+        changed = self.stack.currentWidget() is not page
+        self.stack.setCurrentWidget(page)
+        if changed:
+            self._fade_in(page)
+        self.sidebar.set_active(key if key in SIDEBAR_KEYS else None)
+        page.on_show()
+        self.topbar.set_history(self._hpos > 0, self._hpos < len(self._history) - 1)
+        self._evict()
+        self.refresh_playing()
+        return page
+
+    def _fade_in(self, page: QWidget) -> None:
+        """Short fade when switching pages (the effect is removed afterwards - it costs while active)."""
+        fx = QGraphicsOpacityEffect(page)
+        fx.setOpacity(0.0)
+        page.setGraphicsEffect(fx)
+        anim = QPropertyAnimation(fx, b"opacity", page)
+        anim.setDuration(170)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def done() -> None:
+            try:
+                if page.graphicsEffect() is fx:
+                    page.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+        anim.finished.connect(done)
+        anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _evict(self) -> None:
+        while len(self._lru) > self.MAX_CACHED_PAGES:
+            key = self._lru.pop(0)
+            page = self.pages.pop(key, None)
+            if page is not None and page is not self.stack.currentWidget():
+                self.stack.removeWidget(page)
+                page.deleteLater()
+
+    def back(self) -> None:
+        if self._hpos > 0:
+            self._hpos -= 1
+            key, factory = self._history[self._hpos]
+            self.navigate(key, factory, record=False)
+
+    def forward(self) -> None:
+        if self._hpos < len(self._history) - 1:
+            self._hpos += 1
+            key, factory = self._history[self._hpos]
+            self.navigate(key, factory, record=False)
+
+    def go(self, key: str) -> Page:
+        tidal = self.c.tidal
+        factories: dict[str, Callable[[], Page]] = {
+            "home": lambda: HomePage(self),
+            "tracks": lambda: CollectionTracksPage(self),
+            "albums": lambda: CardsPage(self, "albums", "Albums", tidal.favorite_albums, "your albums",
+                                        stale=lambda ch: "albums" in ch),
+            "artists": lambda: CardsPage(self, "artists", "Artists", tidal.favorite_artists, "your artists",
+                                         stale=lambda ch: "artists" in ch),
+            "mixes": lambda: CardsPage(self, "mixes", "Mixes & Radio", tidal.favorite_mixes, "your mixes",
+                                       empty="No saved mixes yet.", stale=lambda ch: "mixes" in ch),
+            "playlists": lambda: CardsPage(self, "playlists", "Playlists", lambda: _flatten(tidal.library_root()),
+                                           "your playlists", details=True, stale=_playlists_changed),
+        }
+        if key in self._persistent:
+            return self.navigate(key, lambda k=key: self._persistent[k])
+        return self.navigate(key, factories.get(key, factories["home"]))
+
+    def open(self, ref: Any) -> None:
+        if isinstance(ref, FolderRef):
+            self.navigate(f"FolderRef:{ref.id}", lambda: CardsPage(
+                self, f"FolderRef:{ref.id}", ref.title, lambda: self.c.tidal.folder_playlists(ref.id),
+                "the folder", details=True, stale=_playlists_changed))
+        elif isinstance(ref, (PlaylistRef, AlbumRef, MixRef)):
+            self.navigate(f"{type(ref).__name__}:{ref.id}", lambda: TrackListPage(self, ref))
+        elif isinstance(ref, ArtistRef):
+            self.navigate(f"ArtistRef:{ref.id}", lambda: ArtistPage(self, ref))
+        elif isinstance(ref, TrackRef):
+            if ref.album_id:
+                self.open_album_id(ref.album_id)
+            else:
+                self.c.play_tracks([ref], 0, ref.title)
+
+    def open_album_id(self, album_id: str) -> None:
+        self.navigate(f"AlbumRef:{album_id}", lambda: AlbumByIdPage(self, album_id))
+
+    def open_artist_id(self, artist_id: str) -> None:
+        self.navigate(f"ArtistRef:{artist_id}", lambda: ArtistByIdPage(self, artist_id))
+
+    def show_search(self, query: str) -> None:
+        if not self.c.is_logged_in:
+            self._on_message("warning", "Log in to TIDAL (Account) to search.")
+            return
+        key = f"search:{query}"
+        old = self.pages.pop(key, None)   # a new search always asks TIDAL again
+        if old is not None:
+            if key in self._lru:
+                self._lru.remove(key)
+            self.stack.removeWidget(old)
+            old.deleteLater()
+        self.navigate(key, lambda: SearchPage(self, query))
+
+    def _now_playing(self, tab: str) -> None:
+        if self.current_page() is self.now_page and not tab:
+            self.back()
+            return
+        self.go("now")
+        if tab:
+            self.now_page.show_tab(tab)
+
+    def _set_queue_visible(self, on: bool, animate: bool = True) -> None:
+        """Show/hide the play queue; it slides in and out."""
+        on = bool(on)
+        self.c.settings.queue_visible = on
+        self.player.set_queue_visible(on)
+        panel, width = self.queue_panel, 340
+        old = getattr(self, "_queue_anim", None)
+        if old is not None:
+            old.stop()
+        if not animate or not self.isVisible():
+            panel.setFixedWidth(width)
+            panel.setVisible(on)
+            return
+        if on == (panel.isVisible() and panel.maximumWidth() == width):
+            return
+        start = panel.width() if panel.isVisible() else 0
+        panel.setMinimumWidth(0)
+        panel.setMaximumWidth(start)
+        panel.setVisible(True)
+        anim = QPropertyAnimation(panel, b"maximumWidth", self)
+        anim.setDuration(240)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(start)
+        anim.setEndValue(width if on else 0)
+
+        def done() -> None:
+            if on:
+                panel.setFixedWidth(width)
+            else:
+                panel.setVisible(False)
+                panel.setFixedWidth(width)
+        anim.finished.connect(done)
+        self._queue_anim = anim
+        anim.start()
+
     # ------------------------------------------------------------- handlers
+    def refresh_playing(self) -> None:
+        cur = self.c.queue.current()
+        cur_id = cur.id if cur else None
+        page = self.current_page()
+        for t in (page.tables() if page else []):
+            t.set_playing(cur_id)
+
+    def _on_queue(self) -> None:
+        q = self.c.queue
+        self.queue_panel.refresh(q)
+        cur = q.current()
+        self.player.set_track(cur, self.c.is_favorite(cur))
+        self.now_page.set_track(cur)
+        self.refresh_playing()
+
+    def _on_favorites(self) -> None:
+        page = self.current_page()
+        for t in (page.tables() if page else []):
+            t.source.favorites_changed()
+        self.player.set_favorite(self.c.is_favorite(self.c.queue.current()))
+
+    def _on_eq(self, preset, enabled: bool) -> None:
+        self.eq_panel.set_preset(preset, enabled)
+        self.player.set_eq(enabled, preset.name if preset else None)
+
     def _space(self) -> None:
         if not isinstance(self.focusWidget(), QLineEdit):
             self.c.toggle_play()
@@ -336,15 +585,8 @@ class MainWindow(QMainWindow):
             return
         self.output_panel.update_status(st)
         self.eq_panel.update_status(st)
-        self.play_btn.setText("Pause" if (st.loaded and not st.paused) else "Play")
-        self.now_playing.setText(f"Now playing: {st.title}" if st.loaded and st.title else "-")
-        self.pos_label.setText(fmt_time(st.position))
-        self.dur_label.setText(fmt_time(st.duration))
-        if not self._seeking:
-            self.seek_slider.blockSignals(True)
-            frac = (st.position or 0) / st.duration if st.duration else 0.0
-            self.seek_slider.setValue(int(max(0.0, min(1.0, frac)) * 1000))
-            self.seek_slider.blockSignals(False)
+        self.player.update_status(st)
+        self.now_page.update_status(st)
         if st.error:
             if self._banner_source != "status" or self.banner.text() != st.error:
                 self._show_banner(st.error, error=True, source="status")
@@ -354,12 +596,6 @@ class MainWindow(QMainWindow):
               and st.title and st.title != self._banner_title):
             self._hide_banner()  # a message about an earlier track is stale once another one plays
 
-    def _seek_released(self) -> None:
-        self._seeking = False
-        st = self.c.last_status
-        if st and st.duration:
-            self.c.seek(self.seek_slider.value() / 1000.0 * st.duration)
-
     def _show_banner(self, text: str, error: bool, source: str = "message") -> None:
         """*source* "status": mirrors the engine's error and disappears when that error clears.
         "message": a one-off message; it stays until replaced or until a different track plays."""
@@ -367,8 +603,8 @@ class MainWindow(QMainWindow):
         self._banner_source = source
         self._banner_title = st.title if st else None
         self.banner.setText(text)
-        self.banner.setStyleSheet("background:#ffebe9;color:#82071e;padding:6px;" if error
-                                  else "background:#fff8c5;color:#4d2d00;padding:6px;")
+        self.banner.setStyleSheet("background:#3d1210;color:#ffb3ad;padding:8px 24px;" if error
+                                  else "background:#3a2c0a;color:#f2d28b;padding:8px 24px;")
         self.banner.setVisible(True)
 
     def _hide_banner(self) -> None:
@@ -378,19 +614,102 @@ class MainWindow(QMainWindow):
         self.banner.setVisible(False)
 
     def _on_message(self, level: str, text: str) -> None:
-        self.statusBar().showMessage(text, 15000)
         if level in ("error", "warning"):
             self._show_banner(text, error=level == "error")
+        else:
+            self._show_toast(text)
+
+    def _show_toast(self, text: str) -> None:
+        self.toast.setText(text)
+        self.toast.adjustSize()
+        self._place_toast()
+        self.toast.raise_()
+        self._fade_toast(True)
+        self._toast_timer.start(3500)
+
+    def _fade_toast(self, show: bool) -> None:
+        a = self._toast_anim
+        a.stop()
+        a.setStartValue(self._toast_fx.opacity() if self.toast.isVisible() else 0.0)
+        a.setEndValue(1.0 if show else 0.0)
+        if show:
+            self.toast.show()
+        a.start()
+
+    def _toast_faded(self) -> None:
+        if self._toast_anim.endValue() == 0.0:
+            self.toast.hide()
+
+    # --------------------------------------------------------- profile picture
+    def _avatar_file(self):
+        return data_dir() / "profile.png"
+
+    def _refresh_avatar(self) -> None:
+        """Custom picture (Account page) > your TIDAL profile picture > a plain icon."""
+        from .images import rounded
+
+        self._avatar_url = None
+        img = QImage(str(self._avatar_file())) if self._avatar_file().exists() else QImage()
+        pm_small = pm_big = None
+        if not img.isNull():
+            pm_small, pm_big = rounded(img, 32, 16), rounded(img, 88, 44)
+        else:
+            try:
+                self._avatar_url = self.c.tidal.profile_picture() if self.c.is_logged_in else None
+            except Exception:
+                self._avatar_url = None
+            if self._avatar_url:
+                pm_small = images.get_loader().get(self._avatar_url, 32, 16)
+                pm_big = images.get_loader().get(self._avatar_url, 88, 44)
+        self.topbar.set_avatar(pm_small)
+        self.avatar_preview.setPixmap(pm_big or images.placeholder(88, "artist", 44))
+        self.avatar_reset_btn.setEnabled(self._avatar_file().exists())
+
+    def _choose_avatar(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a profile picture", "",
+                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
+        if not path:
+            return
+        img = QImage(path)
+        if img.isNull():
+            self._on_message("error", "That file is not an image TidalAPO can read.")
+            return
+        side = min(img.width(), img.height())
+        square = img.copy((img.width() - side) // 2, (img.height() - side) // 2, side, side)
+        square.scaled(512, 512, Qt.AspectRatioMode.IgnoreAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation).save(str(self._avatar_file()), "PNG")
+        self._refresh_avatar()
+        self._show_toast("Profile picture updated")
+
+    def _reset_avatar(self) -> None:
+        try:
+            self._avatar_file().unlink()
+        except FileNotFoundError:
+            pass
+        self._refresh_avatar()
+
+    def _place_toast(self) -> None:
+        x = (self.width() - self.toast.width()) // 2
+        y = self.height() - self.player.height() - self.toast.height() - 14
+        self.toast.move(max(8, x), max(8, y))
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        if self.toast.isVisible():
+            self._place_toast()
 
     def _on_auth(self, state: str, summary: str) -> None:
         self.account.setText(f"TIDAL: {summary}")
         logged = state == AuthState.LOGGED_IN.value
         self.logout_btn.setEnabled(logged)
-        for w in (self.search_btn, self.myplaylists_btn, self.add_sel_btn, self.play_sel_btn):
-            w.setEnabled(logged)
+        self.refresh_btn.setEnabled(logged)
         if logged and self._login_dialog is not None:
             self._login_dialog.accept()
             self._login_dialog = None
+        page = self.current_page()
+        if logged and page is not None and not page._loaded:
+            page.on_show()
+        self._refresh_avatar()
 
     def _on_challenge(self, challenge: LoginChallenge) -> None:
         QDesktopServices.openUrl(QUrl(challenge.url))
@@ -408,36 +727,14 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.edit.text().strip():
             self.c.login_pkce_complete(dlg.edit.text().strip())
 
-    def _on_search(self, res: SearchResults) -> None:
-        self.res_tracks.clear()
-        for t in res.tracks:
-            it = QTreeWidgetItem([t.title, t.artist, t.album, fmt_time(t.duration), t.quality_hint or ""])
-            it.setData(0, ROLE, t)
-            self.res_tracks.addTopLevelItem(it)
-        self.res_albums.clear()
-        for a in res.albums:
-            it = QTreeWidgetItem([a.title, a.artist, str(a.year or ""), str(a.num_tracks or "")])
-            it.setData(0, ROLE, a)
-            self.res_albums.addTopLevelItem(it)
-        self.res_playlists.clear()
-        for p in res.playlists:
-            it = QTreeWidgetItem([p.title, p.owner, str(p.num_tracks or "")])
-            it.setData(0, ROLE, p)
-            self.res_playlists.addTopLevelItem(it)
-        if not res.tracks and res.playlists:
-            self.results.setCurrentWidget(self.res_playlists)
-
-    def _add_selected(self, play_now: bool) -> None:
-        tab = self.results.currentWidget()
-        items = tab.selectedItems() if isinstance(tab, QTreeWidget) else []
-        if tab is self.res_tracks:
-            self.c.add_tracks([i.data(0, ROLE) for i in items], play_now=play_now)
-        elif tab is self.res_albums:
-            for n, i in enumerate(items):
-                self.c.open_album(i.data(0, ROLE).id, play_now=play_now and n == 0)
-        elif tab is self.res_playlists:
-            for n, i in enumerate(items):
-                self.c.open_playlist(i.data(0, ROLE).id, play_now=play_now and n == 0)
+    def _reload_library(self) -> None:
+        self.c.load_library(refresh=True)
+        for key in [k for k in self.pages if k not in self._persistent]:
+            page = self.pages[key]
+            if page is self.current_page():
+                page.reload()
+            else:
+                page._loaded = False
 
     def _add_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Add audio files", "",
@@ -455,28 +752,6 @@ class MainWindow(QMainWindow):
         if folder:
             paths = write_rate_set(folder, seconds=8.0)
             self.c.add_local_paths([str(p) for p in paths])
-
-    def _refresh_queue(self) -> None:
-        self.queue_list.clear()
-        for i, t in enumerate(self.c.queue.items):
-            prefix = "> " if i == self.c.queue.index else "   "
-            item = QListWidgetItem(prefix + t.display + (f"  [{t.quality_hint}]" if t.quality_hint else ""))
-            if i == self.c.queue.index:
-                f = item.font()
-                f.setBold(True)
-                item.setFont(f)
-            self.queue_list.addItem(item)
-
-    def _queue_op(self, fn) -> None:
-        row = self.queue_list.currentRow()
-        if row >= 0:
-            fn(row)
-
-    def _queue_move(self, delta: int) -> None:
-        row = self.queue_list.currentRow()
-        if row >= 0:
-            self.c.move(row, row + delta)
-            self.queue_list.setCurrentRow(max(0, min(row + delta, self.queue_list.count() - 1)))
 
     def _import_preset(self) -> None:
         start = str(default_apo_config_dir() or "")
@@ -501,7 +776,7 @@ class MainWindow(QMainWindow):
         if notes:
             QMessageBox.information(self, "Preset imported", msg + "\n\nNotes:\n" + "\n".join(notes))
         else:
-            self.statusBar().showMessage(msg, 10000)
+            self._show_toast(msg)
 
     def _save_preset(self) -> None:
         if self.c.preset is None:

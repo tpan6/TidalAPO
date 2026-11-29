@@ -20,9 +20,9 @@ from PySide6.QtWidgets import (
 
 from tidalapo.audio.engine import AudioDevice, DeviceState, EngineStatus, ExclusiveState, RateVerdict
 
-_OK = "color: #1a7f37; font-weight: bold;"
-_WARN = "color: #9a6700; font-weight: bold;"
-_BAD = "color: #cf222e; font-weight: bold;"
+_OK = "color: #3fb950; font-weight: bold;"
+_WARN = "color: #d29922; font-weight: bold;"
+_BAD = "color: #f85149; font-weight: bold;"
 
 
 def _khz(rate: int | None) -> str:
