@@ -10,7 +10,9 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
-from tidalapo.providers.base import TrackRef
+from typing import Any
+
+from tidalapo.providers.base import TrackRef, track_from_dict, track_to_dict
 
 
 @dataclass
@@ -24,6 +26,41 @@ class PlayQueue:
     shuffled: bool = False
     _unshuffled: list[TrackRef] | None = field(default=None, repr=False)
     _rng: random.Random = field(default_factory=random.Random, repr=False)
+
+    # ------------------------------------------------------------ remembering
+    def snapshot(self, max_items: int = 500) -> dict[str, Any]:
+        """The queue as JSON data: tracks (at most *max_items*, around the current one), position in it,
+        "playing from" and, when shuffled, the original order (so turning shuffle off still works)."""
+        items, index = self.items, self.index
+        start = 0
+        if len(items) > max_items:
+            start = max(0, min(index - 100, len(items) - max_items))
+            items = items[start:start + max_items]
+            index -= start
+        out: dict[str, Any] = {"tracks": [track_to_dict(t) for t in items], "index": index, "context": self.context}
+        if self._unshuffled is not None:
+            pos = {id(t): k for k, t in enumerate(items)}
+            out["unshuffled"] = [pos[id(t)] for t in self._unshuffled if id(t) in pos]
+        return out
+
+    def restore(self, data: Any) -> bool:
+        """Load a snapshot() back (shuffle/repeat modes are kept as they are). False if there was nothing usable."""
+        if not isinstance(data, dict):
+            return False
+        raw = data.get("tracks")
+        tracks = [t for t in (track_from_dict(d) for d in (raw if isinstance(raw, list) else [])) if t is not None]
+        if not tracks:
+            return False
+        index = data.get("index")
+        self.items = tracks
+        self.index = index if isinstance(index, int) and 0 <= index < len(tracks) else 0
+        self.context = data.get("context") if isinstance(data.get("context"), str) else ""
+        order = data.get("unshuffled")
+        self._unshuffled = None
+        if self.shuffled and isinstance(order, list):
+            picked = [tracks[i] for i in order if isinstance(i, int) and 0 <= i < len(tracks)]
+            self._unshuffled = picked or None
+        return True
 
     def current(self) -> TrackRef | None:
         return self.items[self.index] if 0 <= self.index < len(self.items) else None

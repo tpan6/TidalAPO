@@ -377,10 +377,17 @@ class TidalUnofficialProvider(StreamingProvider):
         artist = getattr(track, "artist", None)
         album_id = getattr(album, "id", None)
         artist_id = getattr(artist, "id", None)
+        credited = [a for a in (getattr(track, "artists", None) or ([artist] if artist is not None else []))
+                    if getattr(a, "name", None)]
+        if artist_id not in (None, -1):          # main artist first, no duplicates
+            credited.sort(key=lambda a: getattr(a, "id", None) != artist_id)
+        pairs = tuple((str(a.id), a.name) for a in credited if getattr(a, "id", None) not in (None, -1))
+        names = ", ".join(dict.fromkeys(a.name for a in credited)) or (getattr(artist, "name", "") or "")
         return TrackRef(
             provider=PROVIDER, id=tid,
             title=getattr(track, "full_name", None) or track.name,
-            artist=getattr(artist, "name", "") or "",
+            artist=names,
+            artists=tuple(dict.fromkeys(pairs)),
             album=getattr(album, "name", "") or "",
             duration=float(track.duration) if getattr(track, "duration", None) else None,
             quality_hint=quality,
@@ -535,6 +542,36 @@ class TidalUnofficialProvider(StreamingProvider):
         except Exception as exc:
             raise _translate(exc, "search TIDAL") from None
         return SearchResults(tracks=tracks, albums=albums, playlists=playlists, artists=artists)
+
+    def suggest(self, query: str, limit: int = 4) -> SearchResults:
+        """Search-as-you-type: one small request, TIDAL's top hit included, no extra picture lookups."""
+        self._require_login()
+        try:
+            raw = self._session.search(query, models=[tidalapi.media.Track, tidalapi.album.Album,
+                                                      tidalapi.playlist.Playlist, tidalapi.artist.Artist], limit=limit)
+            out = SearchResults(tracks=[self._remember(t) for t in raw.get("tracks") or []],
+                                albums=[self._album_ref(a) for a in raw.get("albums") or []],
+                                playlists=[self._playlist_ref(p) for p in raw.get("playlists") or []],
+                                artists=[self._artist_ref(a) for a in raw.get("artists") or []])
+            out.top_hit = self._any_ref(raw.get("top_hit"))
+        except Exception as exc:
+            raise _translate(exc, "search TIDAL") from None
+        return out
+
+    def _any_ref(self, obj: Any) -> Any:
+        """A tidalapi Track/Album/Playlist/Artist -> our ref (None for anything else, e.g. a video)."""
+        try:
+            if isinstance(obj, tidalapi.artist.Artist):
+                return self._artist_ref(obj)
+            if isinstance(obj, tidalapi.album.Album):
+                return self._album_ref(obj)
+            if isinstance(obj, tidalapi.playlist.Playlist):
+                return self._playlist_ref(obj)
+            if isinstance(obj, tidalapi.media.Track):
+                return self._remember(obj)
+        except Exception:
+            log.debug("top hit not usable", exc_info=True)
+        return None
 
     def track(self, track_id: str) -> TrackRef:
         """Look up one track by its TIDAL id (title, length and catalogue quality)."""
@@ -909,7 +946,7 @@ class TidalUnofficialProvider(StreamingProvider):
         self._require_login()
         try:
             a = self._session.artist(artist_id)
-            top = self._pool.submit(a.get_top_tracks, 10)
+            top = self._pool.submit(a.get_top_tracks, 50)          # the artist page shows 5, "View all" the rest
             albums = self._pool.submit(a.get_albums, 50)
             singles = self._pool.submit(a.get_ep_singles, 50)
             other = self._pool.submit(a.get_other, 30)

@@ -268,6 +268,12 @@ class MpvEngine(PlaybackEngine):
         with self._lock:
             return self._status
 
+    def is_playing(self) -> bool:
+        with self._lock:
+            if self._guard_pending and self._status.loaded:
+                return self._autoplay      # held paused while the output is verified; unpauses after if True
+            return self._status.loaded and not self._status.paused
+
     def diagnostics(self) -> str:
         with self._lock:
             lines = ["== WASAPI format negotiation (mpv ao/wasapi) =="]

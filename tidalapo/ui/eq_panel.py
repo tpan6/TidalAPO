@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QGroupBox,
-    QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
@@ -24,6 +23,8 @@ from PySide6.QtWidgets import (
 from tidalapo.audio.engine import EngineStatus
 from tidalapo.eq import EqPreset, WidthType, analyse
 from tidalapo.eq.model import GAIN_KINDS
+
+from .widgets import FlowLayout
 
 _OK = "color: #3fb950;"
 _WARN = "color: #d29922; font-weight: bold;"
@@ -82,19 +83,19 @@ class EqPanel(QGroupBox):
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._item_changed)
 
-        row1 = QHBoxLayout()
+        # rows wrap in narrow windows instead of running past the edge
+        row1 = FlowLayout()
         row1.addWidget(QLabel("Preset:"))
-        row1.addWidget(self.combo, 1)
+        self.combo.setMinimumWidth(260)
+        row1.addWidget(self.combo)
         row1.addWidget(self.import_btn)
         row1.addWidget(self.save_btn)
         row1.addWidget(self.delete_btn)
-        row2 = QHBoxLayout()
+        row2 = FlowLayout()
         row2.addWidget(self.bypass)
-        row2.addSpacing(16)
         row2.addWidget(QLabel("Preamp:"))
         row2.addWidget(self.preamp)
         row2.addWidget(self.suggest_btn)
-        row2.addStretch(1)
         lay = QVBoxLayout(self)
         lay.addLayout(row1)
         lay.addLayout(row2)

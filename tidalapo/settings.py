@@ -14,6 +14,10 @@ from tidalapo.paths import settings_path
 log = logging.getLogger(__name__)
 
 
+RECENT_SEARCHES = 8
+UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_STEP = 0.7, 2.0, 0.1
+
+
 @dataclass
 class AppSettings:
     device: str = "auto"
@@ -29,6 +33,17 @@ class AppSettings:
     queue_visible: bool = True
     #: EQ per output device: device name -> DeviceEq.to_dict() (see tidalapo.eq.device_eq).
     device_eq: dict = field(default_factory=dict)
+    #: Latest searches, newest first (shown under the search field before you type).
+    recent_searches: list = field(default_factory=list)
+    #: Output mode per device, set by hand to match the DAC: "line" bypasses the EQ (absent = "phone").
+    #: DACs like the FiiO K11 don't tell the computer whether phone out or line out is selected.
+    output_mode: dict = field(default_factory=dict)
+    #: Size of everything (Ctrl + / Ctrl - / Ctrl 0): Qt's scale factor, applied when the app starts.
+    ui_scale: float = 1.0
+    #: Window size and position (QWidget.saveGeometry, base64).
+    window_geometry: str = ""
+    #: What was playing when the app closed: {"queue": PlayQueue.snapshot(), "position": seconds}.
+    last_session: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppSettings":
@@ -49,6 +64,20 @@ class AppSettings:
             s.repeat = "off"
         if not isinstance(s.device_eq, dict):
             s.device_eq = {}
+        try:
+            s.ui_scale = min(UI_SCALE_MAX, max(UI_SCALE_MIN, round(float(s.ui_scale), 2)))
+        except (TypeError, ValueError):
+            s.ui_scale = 1.0
+        if not isinstance(s.window_geometry, str):
+            s.window_geometry = ""
+        if not isinstance(s.output_mode, dict):
+            s.output_mode = {}
+        s.output_mode = {k: "line" for k, v in s.output_mode.items() if isinstance(k, str) and v == "line"}
+        if not isinstance(s.last_session, dict):
+            s.last_session = {}
+        if not isinstance(s.recent_searches, list):
+            s.recent_searches = []
+        s.recent_searches = [q for q in s.recent_searches if isinstance(q, str) and q.strip()][:RECENT_SEARCHES]
         return s
 
     def save(self, path: Path | None = None) -> None:

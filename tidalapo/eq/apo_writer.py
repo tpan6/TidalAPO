@@ -40,6 +40,10 @@ def filter_to_apo(flt: BiquadFilter, index: int) -> str:
         else:
             type_part = base if flt.corner_freq else f"{base}C"
     else:
+        if kind in (FilterKind.LOW_PASS, FilterKind.HIGH_PASS) and flt.apo_type in ("LP", "HP") \
+                and flt.width_type is WidthType.Q and abs(flt.width - 2 ** -0.5) < 1e-9:
+            # Butterworth "LP Fc .. Hz" exactly as Equalizer APO writes it (Q 0.7071 is its default)
+            return f"Filter {index}: {state} {flt.apo_type} Fc {format_frequency(flt.freq_hz)} Hz"
         type_part = {
             FilterKind.PEAKING: "PK",
             FilterKind.LOW_PASS: "LPQ",

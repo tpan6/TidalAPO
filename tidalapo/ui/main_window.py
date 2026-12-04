@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Callable
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QImage, QKeySequence
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QImage, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -38,11 +39,13 @@ from tidalapo.providers.base import (
     MixRef,
     PlaylistRef,
     TrackRef,
+    sized_image,
 )
 from tidalapo.tools.signals import write_rate_set
 
 from . import icons, images, theme
 from .chrome import PlayerBar, QueuePanel, Sidebar, TopBar
+from .taskbar import TaskbarControls
 from .controller import Controller
 from .eq_panel import EqPanel
 from .output_panel import OutputPanel, TextDialog, format_device_caps
@@ -120,6 +123,16 @@ def _playlists_changed(changes: set[str]) -> bool:
     return "library" in changes or any(c.startswith("playlist:") for c in changes)
 
 
+def _running_scale() -> float:
+    """The scale factor this process started with (see tidalapo.app.apply_ui_scale)."""
+    import os
+
+    try:
+        return round(float(os.environ.get("QT_SCALE_FACTOR", "1")), 2)
+    except ValueError:
+        return 1.0
+
+
 class MainWindow(QMainWindow):
     MAX_CACHED_PAGES = 16
 
@@ -132,6 +145,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"TidalAPO {__version__}")
         self.setWindowIcon(icons.app_icon())
         self.resize(1520, 960)
+        self.setMinimumSize(940, 600)           # half of a 1080p screen still fits (Windows snap)
+        self._queue_forced = False              # queue opened by hand in a window too narrow for it
         self._login_dialog: DeviceLoginDialog | None = None
         self._avatar_url: str | None = None
         self.output_panel = OutputPanel(controller.ao)
@@ -187,7 +202,8 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.topbar)
         cl.addWidget(self.banner)
         cl.addWidget(self.stack, 1)
-        body = QHBoxLayout()
+        body_w = QWidget()
+        body = QHBoxLayout(body_w)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         body.addWidget(self.sidebar)
@@ -197,9 +213,22 @@ class MainWindow(QMainWindow):
         rl = QVBoxLayout(root)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(0)
-        rl.addLayout(body, 1)
-        rl.addWidget(self.player)
+        rl.addWidget(body_w, 1)
+        self._root_layout = rl
         self.setCentralWidget(root)
+        # The player bar floats over the bottom of the pages, as frosted glass showing the page behind it
+        # (pages leave room at their end so their last rows scroll clear of it).
+        self.player.setParent(root)
+        self.player.raise_()
+        self.queue_panel.set_bottom_room(theme.PLAYER_H)
+        self.body = body_w
+        # The song page's artwork colours fill the whole window in full-screen song mode (player bar included)
+        self.now_backdrop = self.now_page.backdrop
+        self.now_backdrop.setParent(root)
+        self.now_backdrop.hide()
+        root.installEventFilter(self)
+        self._immersive = False
+        self.player.set_behind(body_w)
 
         self._shortcut(QKeySequence(Qt.Key.Key_Space), self._space)
         self._shortcut(QKeySequence("Ctrl+F"), lambda: (self.search_edit.setFocus(), self.search_edit.selectAll()))
@@ -209,8 +238,32 @@ class MainWindow(QMainWindow):
                                                                        lambda e: e.cursorWordForward(False)))
         self._shortcut(QKeySequence("Ctrl+Left"), self._unless_typing(self.c.previous,
                                                                       lambda e: e.cursorWordBackward(False)))
+        # Esc: close the search suggestions if open, else minimize the song page (main window only, so
+        # dialogs keep their own Esc)
+        self._shortcut(QKeySequence(Qt.Key.Key_Escape), self._escape, Qt.ShortcutContext.WindowShortcut)
+        self._shortcut(QKeySequence(Qt.Key.Key_F11), self.toggle_full_screen, Qt.ShortcutContext.WindowShortcut)
+        if sys.platform == "darwin":            # macOS's own full-screen keys (Ctrl+Cmd+F); on Windows that is F11
+            self._shortcut(QKeySequence(QKeySequence.StandardKey.FullScreen), self.toggle_full_screen,
+                           Qt.ShortcutContext.WindowShortcut)
+        # Ctrl + / Ctrl - / Ctrl 0 (Cmd on macOS): the size of everything
+        for seq, step in ((QKeySequence.StandardKey.ZoomIn, 1), (QKeySequence("Ctrl+="), 1),
+                          (QKeySequence.StandardKey.ZoomOut, -1), (QKeySequence("Ctrl+0"), 0)):
+            self._shortcut(QKeySequence(seq), lambda s=step: self.zoom(s), Qt.ShortcutContext.WindowShortcut)
+        self._zoom_target = self._zoom_running = _running_scale()
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(900)
+        self._zoom_timer.timeout.connect(self._apply_zoom)
+        self._relaunch: list[str] | None = None
+        if controller.settings.window_geometry:
+            from PySide6.QtCore import QByteArray
+
+            self.restoreGeometry(QByteArray.fromBase64(controller.settings.window_geometry.encode()))
 
         self._connect()
+        # previous / play-pause / next on the taskbar thumbnail (Windows) or the Dock menu (macOS)
+        self.taskbar = TaskbarControls(self, self.c.previous, self.c.toggle_play, lambda: self.c.next())
+        QTimer.singleShot(1500, lambda: self.taskbar.added or self.taskbar.add_buttons())
         self.output_panel.set_requested(controller.settings.exclusive, controller.settings.allow_resampling)
         self.output_panel.set_devices(controller.devices or controller.engine.devices(), controller.settings.device)
         self.eq_panel.set_presets(controller.presets.names(), controller.preset.name if controller.preset else None)
@@ -237,10 +290,11 @@ class MainWindow(QMainWindow):
                 fn()
         return run
 
-    def _shortcut(self, seq: QKeySequence, fn: Callable[[], Any]) -> None:
+    def _shortcut(self, seq: QKeySequence, fn: Callable[[], Any],
+                  context: Qt.ShortcutContext = Qt.ShortcutContext.ApplicationShortcut) -> None:
         a = QAction(self)
         a.setShortcut(seq)
-        a.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        a.setShortcutContext(context)
         a.triggered.connect(fn)
         self.addAction(a)
 
@@ -271,6 +325,11 @@ class MainWindow(QMainWindow):
         self.topbar.back.connect(self.back)
         self.topbar.forward.connect(self.forward)
         self.topbar.search.connect(self.show_search)
+        self.topbar.recent = lambda: list(self.c.settings.recent_searches)
+        self.topbar.suggest.connect(c.suggest)
+        self.topbar.chosen.connect(self._suggestion_chosen)
+        self.topbar.forgetSearch.connect(c.forget_search)
+        c.suggestionsReady.connect(self.topbar.show_suggestions)
         self.topbar.account.connect(lambda: self.go("account"))
 
         p = self.player
@@ -286,13 +345,19 @@ class MainWindow(QMainWindow):
         p.nowPlaying.connect(self._now_playing)
         p.outputClicked.connect(lambda: self.go("output"))
         p.deviceMenu.connect(self._device_menu)
+        p.outputModeClicked.connect(self._set_output_mode)
+        p.accentChanged.connect(self._set_accent)
+        c.outputModeChanged.connect(p.show_output_mode)
+        p.show_output_mode(c.output_mode())
         p.eqClicked.connect(lambda: self.go("eq"))
-        c.deviceEqChanged.connect(lambda: self.player.set_eq(self.c.eq_state().enabled and self.c.eq_label() != "off",
-                                                             self.c.eq_label()))
+        p.artistClicked.connect(self.open_artist_id)
+        p.albumClicked.connect(self.open_album_id)
+        c.deviceEqChanged.connect(self._refresh_eq_button)
 
         q = self.queue_panel
         q.playIndex.connect(c.play_index)
         q.removeIndex.connect(c.remove_index)
+        q.artistRequested.connect(self.open_artist_id)
         q.clearRequested.connect(c.clear_queue)
         q.closeRequested.connect(lambda: self._set_queue_visible(False))
 
@@ -338,6 +403,7 @@ class MainWindow(QMainWindow):
         view.collected = self._collected
         view.collectRequested.connect(self._toggle_collected)
         view.linkRequested.connect(self.copy_link)
+        view.artistRequested.connect(self.open_artist_id)
 
     def _collected(self, ref: Any) -> bool | None:
         if getattr(ref, "provider", "") != "tidal" or not self.c.is_logged_in:
@@ -419,9 +485,14 @@ class MainWindow(QMainWindow):
             self._hpos = len(self._history) - 1
         changed = self.stack.currentWidget() is not page
         self.stack.setCurrentWidget(page)
+        self.player.watch(page)
+        self.player.refresh_glass()
         if changed:
             self._fade_in(page)
+            QTimer.singleShot(200, self.player.refresh_glass)     # after the fade-in, then once the page
+            QTimer.singleShot(900, self.player.refresh_glass)     # has had time to fill in
         self.sidebar.set_active(key if key in SIDEBAR_KEYS else None)
+        self._set_immersive(page is self.now_page)
         page.on_show()
         self.topbar.set_history(self._hpos > 0, self._hpos < len(self._history) - 1)
         self._evict()
@@ -501,6 +572,16 @@ class MainWindow(QMainWindow):
             else:
                 self.c.play_tracks([ref], 0, ref.title)
 
+    def _suggestion_chosen(self, ref: Any) -> None:
+        """A pick from the search suggestions: tracks play, everything else opens its page."""
+        query = self.topbar.edit.text().strip()
+        if query:
+            self.c.remember_search(query)
+        if isinstance(ref, TrackRef):
+            self.c.play_tracks([ref], 0, ref.title)
+        else:
+            self.open(ref)
+
     def open_album_id(self, album_id: str) -> None:
         self.navigate(f"AlbumRef:{album_id}", lambda: AlbumByIdPage(self, album_id))
 
@@ -511,6 +592,7 @@ class MainWindow(QMainWindow):
         if not self.c.is_logged_in:
             self._on_message("warning", "Log in to TIDAL (Account) to search.")
             return
+        self.c.remember_search(query)
         key = f"search:{query}"
         old = self.pages.pop(key, None)   # a new search always asks TIDAL again
         if old is not None:
@@ -520,18 +602,105 @@ class MainWindow(QMainWindow):
             old.deleteLater()
         self.navigate(key, lambda: SearchPage(self, query))
 
+    def _escape(self) -> None:
+        if self.topbar.suggestions_visible():
+            self.topbar.hide_suggestions()
+        else:
+            self.close_now_playing()
+
+    def _set_immersive(self, on: bool) -> None:
+        """Full-screen song page: the sidebar, top bar and queue step aside, the artwork's colours fill the
+        window and the player bar sits on them. Leaving the song page brings everything back."""
+        if on == self._immersive:
+            return
+        self._immersive = on
+        self.sidebar.setVisible(not on)
+        self.topbar.setVisible(not on)
+        # the song page stops above the bar (the bar's controls sit on the artwork colours, not on lyrics)
+        self._root_layout.setContentsMargins(0, 0, 0, self.player.height() if on else 0)
+        if on:
+            self.topbar.hide_suggestions()
+            self.queue_panel.setVisible(False)
+            self.now_backdrop.setGeometry(self.centralWidget().rect())
+            self.now_backdrop.lower()
+            self.now_backdrop.show()
+        else:
+            self.now_backdrop.hide()
+            self.queue_panel.setVisible(False)
+            self._responsive()
+            if self.isFullScreen():                     # full screen belongs to the song page
+                self.showNormal()
+                self.now_page.set_full_screen(False)
+        self.player.set_immersive(on)
+
+    def toggle_full_screen(self) -> None:
+        """F11 / the expand button: full screen for the song page (opens it if needed)."""
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            if self.current_page() is not self.now_page:
+                self.go("now")
+            self.showFullScreen()
+        self.now_page.set_full_screen(self.isFullScreen())
+
+    def eventFilter(self, obj, e) -> bool:  # noqa: N802 - keep the window-wide song backdrop sized
+        if obj is self.centralWidget() and e.type() == QEvent.Type.Resize:
+            self.now_backdrop.setGeometry(obj.rect())
+            h = self.player.height()
+            self.player.setGeometry(0, obj.height() - h, obj.width(), h)
+        return super().eventFilter(obj, e)
+
+    def close_now_playing(self) -> None:
+        """Minimize the song page: back to the page you were on before it (Home if there is none)."""
+        if self.current_page() is not self.now_page:
+            return
+        if self._hpos > 0:
+            self.back()
+        else:
+            self.go("home")
+
     def _now_playing(self, tab: str) -> None:
         if self.current_page() is self.now_page and not tab:
-            self.back()
+            self.close_now_playing()
             return
         self.go("now")
         if tab:
             self.now_page.show_tab(tab)
 
+    QUEUE_ROOM = 640      # the page needs at least this much width beside the queue
+
+    def _queue_fits(self) -> bool:
+        return self.width() - self.sidebar.width() - 340 >= self.QUEUE_ROOM
+
+    def _responsive(self) -> None:
+        """Narrow window: icon-only sidebar, and the queue steps aside when the page would get too narrow
+        (the queue button still opens it). Wide again: everything comes back."""
+        self.sidebar.set_compact(self.width() < 1180)
+        if self._immersive:
+            return
+        want = self.c.settings.queue_visible and (self._queue_fits() or self._queue_forced)
+        if want != self.queue_panel.isVisible():
+            self._show_queue_panel(want, animate=False)
+        if self._queue_fits():
+            self._queue_forced = False
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        if hasattr(self, "now_backdrop"):        # (not while the window is still being built)
+            self._responsive()
+        if hasattr(self, "toast") and self.toast.isVisible():
+            self._place_toast()
+
     def _set_queue_visible(self, on: bool, animate: bool = True) -> None:
-        """Show/hide the play queue; it slides in and out."""
+        """The queue button: the user's choice (remembered). In a narrow window it opens anyway."""
         on = bool(on)
         self.c.settings.queue_visible = on
+        self._queue_forced = on and not self._queue_fits()
+        self._show_queue_panel(on, animate)
+
+    def _show_queue_panel(self, on: bool, animate: bool = True) -> None:
+        """Show/hide the play queue; it slides in and out."""
+        on = bool(on)
         self.player.set_queue_visible(on)
         panel, width = self.queue_panel, 340
         old = getattr(self, "_queue_anim", None)
@@ -575,9 +744,15 @@ class MainWindow(QMainWindow):
         q = self.c.queue
         self.queue_panel.refresh(q)
         cur = q.current()
+        # covers before they're needed: the playing track's big one (song page) and the next few tracks'
+        nxt = q.items[q.index + 1:q.index + 4] if q.index >= 0 else []
+        images.get_loader().prefetch([sized_image(cur.cover, 640) if cur and cur.cover else None]
+                                     + [sized_image(t.cover, 160) for t in nxt if t.cover]
+                                     + [sized_image(nxt[0].cover, 640) if nxt and nxt[0].cover else None])
         self.player.set_track(cur, self.c.is_favorite(cur), q.context)
         self.now_page.set_track(cur)
         self.refresh_playing()
+        self.player.refresh_glass(30)                  # (the playing row may sit under the bar)
 
     def _on_favorites(self) -> None:
         page = self.current_page()
@@ -588,7 +763,30 @@ class MainWindow(QMainWindow):
     def _on_eq(self, preset, enabled: bool) -> None:
         st = self.c.eq_state()
         self.eq_panel.set_preset(self.c.preset, st.enabled and st.mode == "preset" and self.c.preset is not None)
-        self.player.set_eq(enabled, self.c.eq_label())
+        self._refresh_eq_button()
+
+    def _set_accent(self, gold: bool) -> None:
+        """Gold accent everywhere while a verified hi-res track plays, teal otherwise."""
+        if not theme.set_accent(gold):
+            return
+        app = QApplication.instance()
+        pal = app.palette()
+        for role in (QPalette.ColorRole.Highlight, QPalette.ColorRole.Link):
+            pal.setColor(role, QColor(theme.ACCENT))
+        app.setPalette(pal)
+        app.setStyleSheet(theme.build_style())
+        self.player.refresh_accent()
+        self.player.set_modes(self.c.queue.shuffled, self.c.queue.repeat_mode)
+        self._refresh_eq_button()
+        self.sidebar.set_gold(gold)                     # the logo's line too (window, taskbar, Dock)
+        self.setWindowIcon(icons.app_icon(gold))
+        app.setWindowIcon(icons.app_icon(gold))
+        self.player.refresh_glass(30)
+        for w in app.allWidgets():                 # painted views read theme.ACCENT when they repaint
+            w.update()
+
+    def _refresh_eq_button(self) -> None:
+        self.player.set_eq(self.c.eq_active(), self.c.eq_label(), "line out" if self.c.is_line_out() else "")
 
     # --------------------------------------------------------- output devices
     def device_label(self, name: str | None = None) -> str:
@@ -604,6 +802,8 @@ class MainWindow(QMainWindow):
         from tidalapo.eq.device_eq import MODE_LABELS, DeviceEq
 
         st = DeviceEq.from_dict(self.c.settings.device_eq.get(name))
+        if self.c.output_mode(name) == "line":
+            return "Line out · EQ off"
         if not st.enabled:
             return "EQ off"
         return f"EQ: {st.preset}" if st.mode == "preset" and st.preset else f"EQ: {MODE_LABELS[st.mode]}"
@@ -611,6 +811,14 @@ class MainWindow(QMainWindow):
     def _device_menu(self) -> None:
         """Quick output switcher (the headphones button) - the full Output page stays one click away."""
         from PySide6.QtCore import QPoint
+
+        m = self._build_device_menu()
+        btn = self.player.out_btn
+        size = m.sizeHint()
+        m.exec(btn.mapToGlobal(QPoint(btn.width() - size.width(), -size.height() - 8)))
+
+    def _build_device_menu(self) -> QMenu:
+        from PySide6.QtGui import QActionGroup
 
         m = QMenu(self)
         m.setToolTipsVisible(True)
@@ -627,6 +835,20 @@ class MainWindow(QMainWindow):
             act.setChecked(name == current)
             act.triggered.connect(lambda _c=False, n=name: self._switch_device(n))
         m.addSeparator()
+        head = m.addAction(f"Output of {self.device_label(current)}")
+        head.setEnabled(False)
+        group = QActionGroup(m)
+        hint = ("Set this to match the DAC: it can't tell the computer which output is selected. "
+                "Line out bypasses the EQ (bit-perfect); phone out uses this device's EQ.")
+        for mode, text in (("phone", "Phone out (headphones) - EQ on"), ("line", "Line out - EQ off")):
+            act = m.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(self.c.output_mode() == mode)
+            act.setToolTip(hint)
+            act.setData(mode)
+            group.addAction(act)
+            act.triggered.connect(lambda _c=False, md=mode: self._set_output_mode(md))
+        m.addSeparator()
         excl = m.addAction("Exclusive mode (bit-perfect, sample rate follows each track)")
         excl.setCheckable(True)
         excl.setChecked(self.c.settings.exclusive)
@@ -634,9 +856,16 @@ class MainWindow(QMainWindow):
             v, self.c.settings.allow_resampling)))
         m.addAction("Equalizer for this device...", lambda: self.go("eq"))
         m.addAction("Output settings...", lambda: self.go("output"))
-        btn = self.player.out_btn
-        size = m.sizeHint()
-        m.exec(btn.mapToGlobal(QPoint(btn.width() - size.width(), -size.height() - 8)))
+        return m
+
+    def _set_output_mode(self, mode: str) -> None:
+        self.c.set_output_mode(mode)
+        if mode == "line":
+            self._show_toast(f"Line out: EQ off for {self.device_label()} (bit-perfect)")
+        else:
+            label_ = self.c.eq_label()
+            self._show_toast(f"Phone out: {self.device_label()}  ·  "
+                             + ("EQ off" if label_ == "off" else f"EQ: {label_}"))
 
     def _switch_device(self, name: str) -> None:
         if name == self.c.settings.device:
@@ -652,9 +881,10 @@ class MainWindow(QMainWindow):
     def _on_status(self, st: EngineStatus | None) -> None:
         if st is None:
             return
+        self.taskbar.set_playing(st.loaded and not st.paused)
         self.output_panel.update_status(st)
         self.eq_panel.update_status(st)
-        self.player.update_status(st)
+        self.player.update_status(st, self.c.resume_point())
         self.now_page.update_status(st)
         if st.error:
             if self._banner_source != "status" or self.banner.text() != st.error:
@@ -762,10 +992,6 @@ class MainWindow(QMainWindow):
         y = self.height() - self.player.height() - self.toast.height() - 14
         self.toast.move(max(8, x), max(8, y))
 
-    def resizeEvent(self, e) -> None:  # noqa: N802
-        super().resizeEvent(e)
-        if self.toast.isVisible():
-            self._place_toast()
 
     def _on_auth(self, state: str, summary: str) -> None:
         self.account.setText(f"TIDAL: {summary}")
@@ -864,5 +1090,40 @@ class MainWindow(QMainWindow):
         TextDialog("Diagnostics (redacted)", text, self).exec()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self.isFullScreen():
+            self.c.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self.c.shutdown()
+        self.taskbar.close()
         super().closeEvent(event)
+        if self._relaunch:                      # zoom changed: start again at the new size
+            from PySide6.QtCore import QProcess
+
+            QProcess.startDetached(self._relaunch[0], self._relaunch[1:])
+            QApplication.quit()
+
+    # ------------------------------------------------------------- zoom
+    def zoom(self, step: int) -> None:
+        """Ctrl + / Ctrl - (step +1/-1) or Ctrl 0 (step 0: back to 100 %). Applied after a short pause, by
+        reopening the app at the new size (Qt scales everything only when it starts)."""
+        from tidalapo.settings import UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP
+
+        target = 1.0 if step == 0 else self._zoom_target + step * UI_SCALE_STEP
+        self._zoom_target = round(min(UI_SCALE_MAX, max(UI_SCALE_MIN, target)), 2)
+        if abs(self._zoom_target - self._zoom_running) < 0.001:
+            self._zoom_timer.stop()
+            self._show_toast(f"Zoom {round(self._zoom_target * 100)} %")
+            return
+        self._show_toast(f"Zoom {round(self._zoom_target * 100)} % - reopening at this size...")
+        self._zoom_timer.start()
+
+    def _apply_zoom(self) -> None:
+        from tidalapo.app import relaunch_argv
+
+        self.c.settings.ui_scale = self._zoom_target
+        self._relaunch = relaunch_argv(["--resume"] if self.c.is_playing() else [])
+        self.close()
+
+    def nativeEvent(self, event_type, message):  # noqa: N802 - Qt API: taskbar thumbnail button clicks
+        if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG"                 and self.taskbar.native_event(int(message)):
+            return True, 0
+        return super().nativeEvent(event_type, message)

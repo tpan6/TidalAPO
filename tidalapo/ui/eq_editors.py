@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -36,6 +37,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QTabBar,
@@ -49,20 +52,27 @@ from tidalapo.eq.biquad import design, log_grid
 from tidalapo.eq.device_eq import (
     BANDS_10,
     BANDS_31,
+    FIXED_Q_TYPES,
     GAIN_TYPES,
     GRAPHIC_RANGE_DB,
     MODE_LABELS,
     MODES,
+    PARAM_HELP,
     PARAM_LABELS,
     Q_10,
     Q_31,
+    Q_MAX,
+    Q_MIN,
+    SLOPE_MAX,
+    SLOPE_MIN,
+    SLOPE_TYPES,
     ParamFilter,
     band_label,
 )
 from tidalapo.eq.model import EqModelError
 
 from . import theme
-from .widgets import label
+from .widgets import FlowLayout, label
 
 if TYPE_CHECKING:  # pragma: no cover
     from .controller import Controller
@@ -75,6 +85,24 @@ GRID_FREQS = (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
 
 def _fmt_freq(f: float) -> str:
     return f"{f / 1000:.3g} kHz" if f >= 1000 else f"{f:.4g} Hz"
+
+
+#: The add buttons under the graph; every other type is in the "More filters" menu.
+MAIN_TYPES = ("PK", "LSC", "HSC", "LPQ", "HPQ")
+MORE_TYPES = tuple(k for k in PARAM_LABELS if k not in MAIN_TYPES)
+#: New filter defaults: (frequency, gain, Q); the LS/HS slope starts at 12 dB/oct.
+TYPE_DEFAULTS = {"PK": (1000.0, 3.0, 1.0), "LSC": (105.0, 3.0, 0.71), "HSC": (8000.0, -2.0, 0.71),
+                 "LS": (105.0, 3.0, 0.71), "HS": (8000.0, -2.0, 0.71), "LPQ": (18000.0, 0.0, 0.71),
+                 "HPQ": (25.0, 0.0, 0.71), "LP": (18000.0, 0.0, 0.71), "HP": (25.0, 0.0, 0.71),
+                 "BP": (1000.0, 0.0, 0.71), "NO": (1000.0, 0.0, 10.0), "AP": (1000.0, 0.0, 0.71)}
+
+
+def width_text(f: ParamFilter) -> str:
+    if f.type in SLOPE_TYPES:
+        return f"{f.slope:g} dB/oct"
+    if f.type in FIXED_Q_TYPES:
+        return "Q 0.71 (Butterworth)"
+    return f"Q {f.q:.2f}"
 
 
 # =================================================================== switch
@@ -135,7 +163,7 @@ class Switch(QAbstractButton):
 class EqGraph(QWidget):
     """Frequency-response plot with draggable points (parametric filters or graphic bands)."""
 
-    filterMoved = Signal(int, float, float, float, bool)   # index, fc, gain, q, live
+    filterMoved = Signal(int, float, float, float, bool)   # index, fc, gain, width (Q or dB/oct slope), live
     bandMoved = Signal(int, float, bool)                   # index, gain, live
     selected = Signal(int)
     addRequested = Signal(str, float, float)               # type, fc, gain
@@ -338,7 +366,7 @@ class EqGraph(QWidget):
         text = f"{PARAM_LABELS[f.type]}  {_fmt_freq(f.fc)}"
         if f.type in GAIN_TYPES:
             text += f"  {f.gain:+.1f} dB"
-        return text + f"  Q {f.q:.2f}"
+        return text + f"  {width_text(f)}"
 
     # ------------------------------------------------------- interaction
     def mousePressEvent(self, e) -> None:  # noqa: N802
@@ -368,7 +396,7 @@ class EqGraph(QWidget):
                 f.fc = round(self._f_at(pos.x()), 1)
                 if f.type in GAIN_TYPES:
                     f.gain = round(self._db_at(pos.y()), 1)
-                self.filterMoved.emit(i, f.fc, f.gain, f.q, True)
+                self.filterMoved.emit(i, f.fc, f.gain, f.width, True)
             self._recompute()
             return
         hover = self._hit(pos)
@@ -384,7 +412,7 @@ class EqGraph(QWidget):
                 self.bandMoved.emit(i, self.gains[i], False)
             else:
                 f = self.filters[i]
-                self.filterMoved.emit(i, f.fc, f.gain, f.q, False)
+                self.filterMoved.emit(i, f.fc, f.gain, f.width, False)
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             self.update()
 
@@ -407,15 +435,17 @@ class EqGraph(QWidget):
         if self.graphic or not (0 <= self.sel < len(self.filters)):
             return
         f = self.filters[self.sel]
-        f.q = round(max(0.1, min(30.0, f.q * factor)), 3)
-        self.filterMoved.emit(self.sel, f.fc, f.gain, f.q, True)
+        if f.type in FIXED_Q_TYPES:            # Butterworth: nothing to change
+            return
+        f.set_width(round(f.width * factor, 3))
+        self.filterMoved.emit(self.sel, f.fc, f.gain, f.width, True)
         self._recompute()
         self._wheel_done.start()
 
     def _commit_selected(self) -> None:
         if not self.graphic and 0 <= self.sel < len(self.filters):
             f = self.filters[self.sel]
-            self.filterMoved.emit(self.sel, f.fc, f.gain, f.q, False)
+            self.filterMoved.emit(self.sel, f.fc, f.gain, f.width, False)
 
     def wheelEvent(self, e) -> None:  # noqa: N802
         if self.graphic:
@@ -461,6 +491,10 @@ class EqGraph(QWidget):
             m.addAction("Add peak here", lambda: self.addRequested.emit("PK", fc, g))
             m.addAction("Add low shelf here", lambda: self.addRequested.emit("LSC", fc, g))
             m.addAction("Add high shelf here", lambda: self.addRequested.emit("HSC", fc, g))
+            more = m.addMenu("Add another filter here")
+            for key in PARAM_LABELS:
+                if key not in ("PK", "LSC", "HSC"):
+                    more.addAction(PARAM_LABELS[key], lambda k=key: self.addRequested.emit(k, fc, g))
         m.exec(global_pos)
         self.update()
 
@@ -521,18 +555,27 @@ class ParametricEditor(QWidget):
         self.graph = EqGraph()
         self.graph.setMinimumHeight(300)
         lay.addWidget(self.graph)
-        hint = label("Drag a point to set frequency and gain · scroll, Ctrl+scroll or pinch to change its width "
-                     "(Q) · double-click to add a peak · right-click for type / remove", "dim")
+        hint = label("Drag a point to set frequency and gain · scroll or pinch to change its width (Q, or the "
+                     "slope of LS/HS shelves) · double-click to add a peak · right-click for every Equalizer APO "
+                     "filter type / remove", "dim")
+        hint.setWordWrap(True)
         lay.addWidget(hint)
-        tools = QHBoxLayout()
-        for text, kind in (("+ Peak", "PK"), ("+ Low shelf", "LSC"), ("+ High shelf", "HSC"),
-                           ("+ Low pass", "LPQ"), ("+ High pass", "HPQ")):
-            b = QPushButton(text)
-            b.setToolTip({"LPQ": "Removes highs above the frequency", "HPQ": "Removes lows below the frequency"}
-                         .get(kind, ""))
+        tools = FlowLayout()                    # wraps onto a second line in narrow windows
+        for kind in MAIN_TYPES:
+            b = QPushButton("+ " + PARAM_LABELS[kind].split(" (")[0])
+            b.setToolTip(f"{PARAM_HELP[kind]}  ({kind})")
             b.clicked.connect(lambda _c=False, k=kind: self._add(k))
             tools.addWidget(b)
-        tools.addStretch(1)
+        self.more_btn = QPushButton("+ More filters \u25be")
+        self.more_btn.setToolTip("Every other Equalizer APO filter type: slope shelves (LS/HS), Butterworth "
+                                 "low/high pass (LP/HP), band pass (BP), notch (NO) and all pass (AP)")
+        more = QMenu(self.more_btn)
+        for kind in MORE_TYPES:
+            act = more.addAction(PARAM_LABELS[kind], lambda k=kind: self._add(k))
+            act.setToolTip(PARAM_HELP[kind])
+        more.setToolTipsVisible(True)
+        self.more_btn.setMenu(more)
+        tools.addWidget(self.more_btn)
         self.remove_btn = QPushButton("Remove")
         self.remove_btn.clicked.connect(self._remove_selected)
         self.reset_btn = QPushButton("Reset")
@@ -545,7 +588,7 @@ class ParametricEditor(QWidget):
             tools.addWidget(b)
         lay.addLayout(tools)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["ON", "TYPE", "FREQUENCY (HZ)", "GAIN (DB)", "Q"])
+        self.table.setHorizontalHeaderLabels(["ON", "TYPE", "FREQUENCY (HZ)", "GAIN (DB)", "Q / SLOPE"])
         self.table.verticalHeader().setVisible(True)
         self.table.verticalHeader().setDefaultSectionSize(40)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -597,10 +640,22 @@ class ParametricEditor(QWidget):
         s.setKeyboardTracking(False)
         return s
 
+    def _clear_cell_widgets(self) -> None:
+        """Delete the previous row widgets: Qt only detaches a replaced cell widget, and when the table is
+        refilled twice before it lays out, the detached ones were left stacked in its top-left corner."""
+        for row in range(self.table.rowCount()):
+            for col in range(self.table.columnCount()):
+                w = self.table.cellWidget(row, col)
+                if w is not None:
+                    self.table.removeCellWidget(row, col)
+                    w.hide()
+                    w.deleteLater()
+
     def _fill_table(self) -> None:
         self._updating = True
         try:
             sel = self.graph.sel
+            self._clear_cell_widgets()
             self.table.setRowCount(len(self.filters))
             for row, f in enumerate(self.filters):
                 on = QCheckBox()
@@ -614,7 +669,9 @@ class ParametricEditor(QWidget):
                 combo = QComboBox()
                 for key, text in PARAM_LABELS.items():
                     combo.addItem(text, key)
+                    combo.setItemData(combo.count() - 1, PARAM_HELP[key], Qt.ItemDataRole.ToolTipRole)
                 combo.setCurrentIndex(list(PARAM_LABELS).index(f.type))
+                combo.setToolTip(PARAM_HELP[f.type])
                 combo.currentIndexChanged.connect(lambda i, r=row, cb=combo: self._set_type(r, cb.itemData(i)))
                 self.table.setCellWidget(row, COL_TYPE, combo)
                 fc = self._spin(10.0, 24000.0, 1, 10.0, f.fc)
@@ -624,8 +681,16 @@ class ParametricEditor(QWidget):
                 gain.setEnabled(f.type in GAIN_TYPES)
                 gain.valueChanged.connect(lambda v, r=row: self._cell(r, "gain", v))
                 self.table.setCellWidget(row, COL_GAIN, gain)
-                q = self._spin(0.1, 30.0, 3, 0.05, f.q)
-                q.valueChanged.connect(lambda v, r=row: self._cell(r, "q", v))
+                if f.type in SLOPE_TYPES:        # LS / HS: slope in dB per octave
+                    q = self._spin(SLOPE_MIN, SLOPE_MAX, 1, 0.5, f.slope, " dB/oct")
+                    q.setToolTip("Shelf slope (Equalizer APO uses 6 or 12 dB per octave)")
+                else:
+                    q = self._spin(Q_MIN, Q_MAX, 3, 0.05, f.q)
+                    if f.type in FIXED_Q_TYPES:
+                        q.setValue(0.707)
+                        q.setEnabled(False)
+                        q.setToolTip("Butterworth (fixed Q 0.7071); use LPQ/HPQ to set Q")
+                q.valueChanged.connect(lambda v, r=row: self._cell(r, "width", v))
                 self.table.setCellWidget(row, COL_Q, q)
             if 0 <= sel < len(self.filters):
                 self.table.selectRow(sel)
@@ -638,7 +703,7 @@ class ParametricEditor(QWidget):
         f = self.filters[row]
         self._updating = True
         try:
-            for col, value in ((COL_FC, f.fc), (COL_GAIN, f.gain), (COL_Q, f.q)):
+            for col, value in ((COL_FC, f.fc), (COL_GAIN, f.gain), (COL_Q, f.width)):
                 w = self.table.cellWidget(row, col)
                 if isinstance(w, QDoubleSpinBox):
                     w.blockSignals(True)
@@ -650,7 +715,10 @@ class ParametricEditor(QWidget):
     def _cell(self, row: int, attr: str, value) -> None:
         if self._updating or row >= len(self.filters):
             return
-        setattr(self.filters[row], attr, value)
+        if attr == "width":
+            self.filters[row].set_width(value)
+        else:
+            setattr(self.filters[row], attr, value)
         self.graph.set_filters(self.filters, self.graph.preamp)
         self._push()
 
@@ -668,18 +736,17 @@ class ParametricEditor(QWidget):
         self._updating = False
 
     # ----------------------------------------------------------- editing
-    def _moved(self, i: int, fc: float, gain: float, q: float, live: bool) -> None:
+    def _moved(self, i: int, fc: float, gain: float, width: float, live: bool) -> None:
         if i >= len(self.filters):
             return
         f = self.filters[i]
-        f.fc, f.gain, f.q = fc, gain, q
+        f.fc, f.gain = fc, gain
+        f.set_width(width)
         self._update_row(i)
         self._push(live=live)
 
     def _add(self, kind: str, fc: float | None = None, gain: float | None = None) -> None:
-        defaults = {"PK": (1000.0, 3.0, 1.0), "LSC": (105.0, 3.0, 0.71), "HSC": (8000.0, -2.0, 0.71),
-                    "LPQ": (18000.0, 0.0, 0.71), "HPQ": (25.0, 0.0, 0.71)}
-        d_fc, d_gain, d_q = defaults[kind]
+        d_fc, d_gain, d_q = TYPE_DEFAULTS[kind]
         f = ParamFilter(kind, fc if fc is not None else d_fc, (gain if gain is not None else d_gain)
                         if kind in GAIN_TYPES else 0.0, d_q, True)
         self.filters.append(f)
@@ -704,6 +771,8 @@ class ParametricEditor(QWidget):
         f.type = kind
         if kind not in GAIN_TYPES:
             f.gain = 0.0
+        if kind == "NO" and f.q < 2.0:          # a notch is narrow
+            f.q = TYPE_DEFAULTS["NO"][2]
         self._push()
         self._fill_table()
 
@@ -750,8 +819,10 @@ class GraphicEditor(QWidget):
         lay.addWidget(self.graph)
         lay.addWidget(label(f"{len(self.bands)} constant-Q peaking bands (Q {self.q:.2f}), ±{GRAPHIC_RANGE_DB:g} dB. "
                             "Drag a slider or a point on the curve; double-click a point for 0 dB; "
-                            "hold Shift for 0.5 dB steps.", "dim"))
-        row = QHBoxLayout()
+                            "hold Shift for 0.5 dB steps.", "dim", wrap=True))
+        strip = QWidget()                      # the sliders scroll sideways in a narrow window
+        row = QHBoxLayout(strip)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(2 if len(self.bands) > 12 else 10)
         self.sliders: list[QSlider] = []
         self.values: list[QLabel] = []
@@ -778,7 +849,15 @@ class GraphicEditor(QWidget):
             row.addLayout(col)
             self.sliders.append(s)
             self.values.append(val)
-        lay.addLayout(row)
+        sa = QScrollArea()
+        sa.setWidget(strip)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.Shape.NoFrame)
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        sa.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        sa.setMinimumHeight(strip.sizeHint().height() + 14)
+        lay.addWidget(sa)
         tools = QHBoxLayout()
         flat = QPushButton("Flat")
         flat.clicked.connect(lambda: self.c.set_graphic_gains(self.mode, [0.0] * len(self.bands)))
@@ -836,20 +915,32 @@ class EqualizerView(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
-        head = QHBoxLayout()
+        head = FlowLayout(spacing=10)           # wraps in narrow windows
         self.switch = Switch()
         self.switch.toggled.connect(self.c.set_eq_enabled)
         head.addWidget(self.switch)
         self.state = label("EQ off", "h3")
         head.addWidget(self.state)
-        head.addSpacing(16)
         self.device = label("", "muted")
-        head.addWidget(self.device, 1)
+        head.addWidget(self.device)
+        # Phone out / line out for this device (set by hand: the DAC doesn't report it)
+        self.output = QTabBar()
+        for text in ("Phone out", "Line out"):
+            self.output.addTab(text)
+        self.output.setDrawBase(False)
+        self.output.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.output.setToolTip("Which output the DAC is set to. Line out bypasses the EQ (bit-perfect); "
+                               "phone out uses it. Set it to match the DAC - it can't tell the computer.")
+        self.output.currentChanged.connect(lambda i: self.c.set_output_mode("line" if i == 1 else "phone"))
+        head.addWidget(self.output)
         self.save_btn = QPushButton("Save as preset...")
         self.save_btn.setToolTip("Save this EQ to the preset library as an Equalizer APO compatible text file.")
         self.save_btn.clicked.connect(self._save)
         head.addWidget(self.save_btn)
         lay.addLayout(head)
+        self.line_note = label("Line out: this device plays without EQ (bit-perfect). Your EQ is kept and comes "
+                               "back in phone out - you can still edit it here.", "infoNote", wrap=True)
+        lay.addWidget(self.line_note)
         self.tabs = QTabBar()
         for mode in MODES:
             self.tabs.addTab(MODE_LABELS[mode])
@@ -878,6 +969,7 @@ class EqualizerView(QWidget):
         self.tabs.setCurrentIndex(MODES.index(st.mode))
         self.tabs.blockSignals(False)
         self.stack.setCurrentIndex(MODES.index(st.mode))
+        self._size_to_current()
         for mode in ("parametric", "graphic10", "graphic31"):
             self.editors[mode].refresh()
         self._header()
@@ -889,8 +981,17 @@ class EqualizerView(QWidget):
         self.switch.setChecked(st.enabled)
         self.switch.blockSignals(False)
         label_ = self.c.eq_label()
-        self.state.setText("EQ off" if label_ == "off" else f"EQ on · {label_}")
-        self.device.setText(f"Saved for {self._device_name()} - each output device keeps its own EQ")
+        line = self.c.is_line_out()
+        if line:
+            self.state.setText("EQ bypassed · line out")
+        else:
+            self.state.setText("EQ off" if label_ == "off" else f"EQ on · {label_}")
+        self.device.setText(f"Saved for {self._device_name()}")
+        self.device.setToolTip("Each output device keeps its own EQ")
+        self.output.blockSignals(True)
+        self.output.setCurrentIndex(1 if line else 0)
+        self.output.blockSignals(False)
+        self.line_note.setVisible(line)
 
     def _headroom(self) -> None:
         for mode in ("parametric", "graphic10", "graphic31"):
@@ -904,6 +1005,15 @@ class EqualizerView(QWidget):
 
     def _tab(self, idx: int) -> None:
         self.c.set_eq_mode(MODES[idx])
+
+    def _size_to_current(self) -> None:
+        """Only the shown editor counts for the page width (the 31-band one is widest)."""
+        current = self.stack.currentWidget()
+        for i in range(self.stack.count()):
+            w = self.stack.widget(i)
+            pol = QSizePolicy.Policy.Preferred if w is current else QSizePolicy.Policy.Ignored
+            w.setSizePolicy(pol, pol)
+        self.stack.updateGeometry()
 
     def _save(self) -> None:
         preset = self.c.effective_preset()

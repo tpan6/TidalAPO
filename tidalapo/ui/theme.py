@@ -12,10 +12,19 @@ BORDER = "#222222"
 TEXT = "#ffffff"
 MUTED = "#a3a3a3"
 DIM = "#6b6b6b"
-ACCENT = "#3be0d1"          # active track / selection highlight
-ACCENT_DIM = "#103a37"
+TEAL, TEAL_DIM, TEAL_BG = "#3be0d1", "#103a37", "#0b2a27"
+GOLD = "#ffd432"            # TIDAL's hi-res ("MAX") gold
+BADGE_MINT = "#2fe0a8"      # TIDAL's mint-green quality badge (CD quality)
+GOLD_DIM, GOLD_BG = "#3d3209", "#2a2306"
+#: The accent (playing track, switches, selection...). Teal normally; gold while a hi-res track plays
+#: (see set_accent). Read it at paint time - it can change while the app runs.
+ACCENT, ACCENT_DIM, ACCENT_BG = TEAL, TEAL_DIM, TEAL_BG
+#: Height of the player bar. It floats over the bottom of the window (frosted glass over the page), so
+#: scrolling content leaves this much room at its end.
+PLAYER_H = 88
 OK = "#3fb950"
 WARN = "#d29922"
+ORANGE = "#f0883e"          # quality-badge warning (kept apart from gold)
 BAD = "#f85149"
 
 FONT = ('"Segoe UI Variable Text", "Segoe UI", ".AppleSystemUIFont", "SF Pro Text", "Helvetica Neue", '
@@ -23,7 +32,9 @@ FONT = ('"Segoe UI Variable Text", "Segoe UI", ".AppleSystemUIFont", "SF Pro Tex
 NAV_IDLE = "#8c8c8c"        # TIDAL: white at 55 %
 SECTION = "#5c5c5c"         # TIDAL: white at 30-35 %
 
-STYLE = f"""
+def build_style() -> str:
+    """The application style sheet for the current accent."""
+    return f"""
 * {{ font-family: {FONT}; }}
 QWidget {{ color: {TEXT}; font-size: 14px; }}
 QMainWindow, QDialog, QMessageBox {{ background: {BG}; }}
@@ -37,14 +48,19 @@ QLabel#kicker {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spaci
 QLabel#muted {{ color: {MUTED}; }}
 QLabel#dim {{ color: {DIM}; font-size: 12px; }}
 QLabel#sectionTitle {{ color: {SECTION}; font-size: 13px; font-weight: 600; padding: 12px 12px 4px 12px; }}
-QLabel#badge {{ background: #071a19; color: {ACCENT}; border: 1px solid #1d3533; border-radius: 17px;
-               padding: 7px 16px; font-size: 13px; font-weight: 600; }}
-QLabel#badge[state="warn"] {{ background: #1f1806; color: {WARN}; border-color: #3d300e; }}
-QLabel#badge[state="bad"] {{ background: #200b0a; color: {BAD}; border-color: #44201d; }}
+QLabel#badge {{ background: qradialgradient(cx:0.5, cy:0.5, radius:0.8, fx:0.5, fy:0.45, stop:0 #0f3b2d, stop:0.7 #061511, stop:1 #061511); color: {BADGE_MINT}; border: 1px solid #16483a;
+               border-radius: 17px; padding: 7px 16px; font-size: 13px; font-weight: 600; }}
+QLabel#badge[state="hires"] {{ background: qradialgradient(cx:0.5, cy:0.5, radius:0.8, fx:0.5, fy:0.45, stop:0 #3d3108, stop:0.7 #161203, stop:1 #161203); color: {GOLD}; border-color: #5c4a10; }}
+QLabel#badge[state="warn"] {{ background: qradialgradient(cx:0.5, cy:0.5, radius:0.8, fx:0.5, fy:0.45, stop:0 #3a1d0c, stop:0.7 #150a04, stop:1 #150a04); color: {ORANGE}; border-color: #5a3015; }}
+QLabel#badge[state="bad"] {{ background: qradialgradient(cx:0.5, cy:0.5, radius:0.8, fx:0.5, fy:0.45, stop:0 #3a100e, stop:0.7 #150505, stop:1 #150505); color: {BAD}; border-color: #5a1f1b; }}
+QPushButton#textLink {{ background: transparent; border: none; color: {MUTED}; font-weight: 600; padding: 4px 6px; }}
+QPushButton#textLink:hover {{ color: {TEXT}; }}
+QLabel#infoNote {{ background: #0c1716; color: #a9d8d3; border: 1px solid #1d3533; border-radius: 8px;
+                  padding: 8px 12px; }}
 QLabel#badge[state="idle"] {{ background: #0e0e0e; color: {DIM}; border-color: {BORDER}; }}
 
 QWidget#sidebar {{ background: {SIDEBAR}; border-right: 1px solid #111; }}
-QWidget#playerBar {{ background: #0b0b0b; border-top: 1px solid {BORDER}; }}
+QWidget#playerBar {{ background: transparent; border: none; }}   /* painted: frosted glass (PlayerBar) */
 QWidget#navPill {{ background: #141414; border-radius: 16px; }}
 
 QPushButton {{ background: {ELEVATED}; color: {TEXT}; border: none; border-radius: 17px; padding: 7px 18px;
@@ -130,5 +146,24 @@ QSplitter::handle {{ background: {BG}; }}
 """
 
 
+STYLE = build_style()
+
+
+def is_gold() -> bool:
+    return ACCENT == GOLD
+
+
+def set_accent(gold: bool) -> bool:
+    """Switch the accent to gold (hi-res playing) or back to teal. True if it changed - the caller then
+    re-applies the style sheet and refreshes anything that baked the colour in (icons)."""
+    global ACCENT, ACCENT_DIM, ACCENT_BG, STYLE
+    new = (GOLD, GOLD_DIM, GOLD_BG) if gold else (TEAL, TEAL_DIM, TEAL_BG)
+    if (ACCENT, ACCENT_DIM, ACCENT_BG) == new:
+        return False
+    ACCENT, ACCENT_DIM, ACCENT_BG = new
+    STYLE = build_style()
+    return True
+
+
 def apply(app) -> None:  # pragma: no cover - visual
-    app.setStyleSheet(STYLE)
+    app.setStyleSheet(build_style())

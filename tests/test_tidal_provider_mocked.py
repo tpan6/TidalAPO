@@ -456,3 +456,33 @@ def test_tidalapi_api_surface_used_by_provider_exists():
     assert isinstance(tidalapi.media.Stream.is_mpd, property) and isinstance(tidalapi.media.Stream.is_bts, property)
     assert tidalapi.Config().pkce_uri_redirect == "https://tidal.com/android/login/auth"
     assert {q.value for q in tidalapi.media.Quality} >= {"LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS"}
+
+
+def test_every_credited_artist_is_kept_main_artist_first():
+    prov, *_ = logged_in_provider()
+    t = FakeTrack(5)
+    main, feat = SimpleNamespace(id=11, name="Main"), SimpleNamespace(id=22, name="Guest")
+    t.artist, t.artists = main, [feat, main]
+    ref = prov._remember(t)
+    assert ref.artist == "Main, Guest" and ref.artist_id == "11"
+    assert ref.artist_links() == [("11", "Main"), ("22", "Guest")]
+    solo = prov._remember(FakeTrack(6))            # no ids at all: plain text, nothing to link to
+    assert solo.artist == "Artist" and solo.artist_links() == [(None, "Artist")]
+
+
+def test_suggest_is_one_small_request_with_the_top_hit(monkeypatch):
+    prov, sess, _ = logged_in_provider()
+    top = object.__new__(tidalapi.artist.Artist)
+    top.id, top.name, top.picture = 99, "Top Artist", None
+    calls = []
+
+    def search(query, models=None, limit=50):
+        calls.append(limit)
+        return {"tracks": [sess.tracks[1]], "albums": [], "playlists": [], "artists": [top], "top_hit": top}
+
+    sess.search = search
+    prov._with_pictures = lambda refs: pytest.fail("suggestions must not look up pictures")
+    r = prov.suggest("top", limit=4)
+    assert calls == [4]
+    assert r.top_hit is not None and r.top_hit.name == "Top Artist" and r.top_hit.id == "99"
+    assert [a.name for a in r.artists] == ["Top Artist"] and len(r.tracks) == 1

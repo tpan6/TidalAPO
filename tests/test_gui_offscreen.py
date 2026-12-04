@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from pathlib import Path
 from concurrent.futures import Future
 
 import pytest
@@ -448,3 +449,779 @@ def test_vertical_wheel_over_a_shelf_scrolls_the_page(app):
     wheel(-120, 0)                                      # sideways (touchpad swipe / tilt wheel)
     assert pump(app, 1, lambda: shelf.view.horizontalScrollBar().value() > 50)
     area.close()
+
+
+def _span_center(font, links, rect, i):
+    from PySide6.QtGui import QFontMetrics
+
+    from tidalapo.ui.widgets import link_spans
+
+    return link_spans(QFontMetrics(font), links, rect)[i][0].center()
+
+
+def test_artist_names_are_links_everywhere(app, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from tidalapo.providers.base import AlbumRef
+    from tidalapo.ui.widgets import COL_ALBUM, COL_ARTIST, CardView, TrackTable, scaled_font
+
+    duo = TrackRef("tidal", "1", "Duet", "Ann, Bob", "LP", 60.0, album_id="77", artist_id="10",
+                   artists=(("10", "Ann"), ("20", "Bob")))
+    plain = TrackRef("local", "x", "File", "Someone", "", 60.0)
+    assert duo.artist_links() == [("10", "Ann"), ("20", "Bob")] and plain.artist_links() == [(None, "Someone")]
+
+    # track table: each name opens its own artist, the album cell opens the album
+    t = TrackTable(show_added=False)
+    t.resize(1000, 300)
+    t.show()
+    t.set_tracks([duo, plain])
+    pump(app, 0.2)
+    artists, albums = [], []
+    t.artistRequested.connect(artists.append)
+    t.albumRequested.connect(albums.append)
+    cell = t.link_rect(t.visualRect(t.proxy.index(0, COL_ARTIST)))
+    QTest.mouseClick(t.viewport(), Qt.MouseButton.LeftButton, pos=_span_center(t.font(), duo.artist_links(), cell, 1))
+    QTest.mouseClick(t.viewport(), Qt.MouseButton.LeftButton, pos=_span_center(t.font(), duo.artist_links(), cell, 0))
+    cell = t.link_rect(t.visualRect(t.proxy.index(0, COL_ALBUM)))
+    QTest.mouseClick(t.viewport(), Qt.MouseButton.LeftButton, pos=_span_center(t.font(), [("77", "LP")], cell, 0))
+    cell = t.link_rect(t.visualRect(t.proxy.index(1, COL_ARTIST)))   # no id: not a link
+    QTest.mouseClick(t.viewport(), Qt.MouseButton.LeftButton, pos=_span_center(t.font(), plain.artist_links(), cell, 0))
+    assert artists == ["20", "10"] and albums == ["77"]
+    t.close()
+
+    # card subtitle (album card): the artist name under the cover
+    v = CardView()
+    v.resize(900, 400)
+    v.show()
+    v.set_items([AlbumRef("tidal", "5", "Record", "Cara", artist_id="30")])
+    pump(app, 0.2)
+    from_cards = []
+    v.artistRequested.connect(from_cards.append)
+    idx = v.model().index(0, 0)
+    QTest.mouseClick(v.viewport(), Qt.MouseButton.LeftButton,
+                     pos=_span_center(scaled_font(v.font(), 0.92), [("30", "Cara")], v._subtitle_rect(idx), 0))
+    assert from_cards == ["30"]
+    v.close()
+
+    # player bar, queue and Now Playing go through the window to the artist / album page
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        opened = []
+        w.open_artist_id = lambda aid: opened.append(("artist", aid))
+        w.open_album_id = lambda aid: opened.append(("album", aid))
+        w.player.artistClicked.disconnect()
+        w.player.albumClicked.disconnect()
+        w.player.artistClicked.connect(w.open_artist_id)
+        w.player.albumClicked.connect(w.open_album_id)
+        w.player.set_track(duo, False, "Mix")
+        pump(app, 0.2)
+        line = w.player.artist
+        assert line.text() == "Ann, Bob" and w.player.title.text() == "Duet"
+        QTest.mouseClick(line, Qt.MouseButton.LeftButton, pos=_span_center(line.font(), duo.artist_links(), line.rect(), 1))
+        QTest.mouseClick(w.player.title, Qt.MouseButton.LeftButton,
+                         pos=_span_center(w.player.title.font(), [("77", "Duet")], w.player.title.rect(), 0))
+        assert opened == [("artist", "20"), ("album", "77")]
+
+        got = []
+        w.queue_panel.artistRequested.connect(got.append)
+        c.add_tracks([duo, duo], play_now=False)
+        w._set_queue_visible(True)
+        pump(app, 0.5)
+        qv = w.queue_panel.view
+        hit = None
+        for row in range(w.queue_panel.model.rowCount()):
+            if w.queue_panel.model.rows[row][0] == "track":
+                from tidalapo.ui.chrome import _queue_artist_rect
+
+                idx = w.queue_panel.model.index(row, 0)
+                state = w.queue_panel.model.rows[row][2][1]
+                rect = _queue_artist_rect(qv.visualRect(idx), state)
+                hit = _span_center(scaled_font(qv.font(), 0.9), duo.artist_links(), rect, 0)
+                break
+        assert hit is not None and w.queue_panel._link_under(hit)[2] == "10"
+        QTest.mouseClick(qv.viewport(), Qt.MouseButton.LeftButton, pos=hit)
+        assert pump(app, 1, lambda: got == ["10"])
+
+        # Now Playing: artist names and the title (-> album)
+        opened.clear()
+        np = w.now_page
+        np.set_track(duo)
+        w._now_playing("")
+        pump(app, 0.3)
+        a = np.t_artist
+        QTest.mouseClick(a, Qt.MouseButton.LeftButton, pos=_span_center(a.font(), duo.artist_links(), a.rect(), 1))
+        QTest.mouseClick(np.t_title, Qt.MouseButton.LeftButton, pos=np.t_title.rect().center())
+        assert opened == [("artist", "20"), ("album", "77")]
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_device_and_eq_changes_keep_play_pause_state(app, tmp_path):
+    """Switching device / exclusive mode reopens the track: paused stays paused (same spot), playing keeps playing.
+    EQ edits apply live and never reopen it."""
+    from tidalapo.eq.device_eq import ParamFilter
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=20.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    loads = []
+    real_load = c.engine.load
+    c.engine.load = lambda item, start=0.0, autoplay=True: (loads.append(autoplay), real_load(item, start, autoplay))
+    try:
+        c.add_local_paths([str(files[44100])], play_now=True)
+        assert pump(app, 8, lambda: c.is_playing() and (c.engine.status().position or 0) > 0.5)
+        c.toggle_play()                                                    # pause
+        assert pump(app, 2, lambda: c.engine.status().paused)
+        pos = c.engine.status().position
+        loads.clear()
+        c.set_param_filters([ParamFilter("PK", 1000, 4, 1.0)])
+        c.set_graphic_gains("graphic10", [2.0] * 10)
+        c.set_eq_enabled(False)
+        pump(app, 1)
+        assert loads == [] and c.engine.status().paused                    # EQ: live, no reopen, still paused
+        c.set_output(device="dac-b")
+        assert pump(app, 3, lambda: loads == [False])
+        c.set_output(exclusive=not c.settings.exclusive)
+        assert pump(app, 3, lambda: loads == [False, False])
+        pump(app, 2)
+        st = c.engine.status()
+        assert st.loaded and st.paused and not c.is_playing() and abs((st.position or 0) - pos) < 0.3
+        c.toggle_play()                                                    # play
+        assert pump(app, 3, lambda: c.is_playing())
+        c.set_output(device="dac-c")
+        assert pump(app, 3, lambda: loads[-1:] == [True])
+        assert pump(app, 5, lambda: not c.engine.status().paused and (c.engine.status().position or 0) > pos + 0.5)
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_click_on_the_progress_bar_seeks_there(app, tmp_path):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=20.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.add_local_paths([str(files[44100])], play_now=True)
+        assert pump(app, 8, lambda: c.is_playing() and (c.last_status.duration or 0) > 19)
+        s = w.player.slider
+        seeks = []
+        w.player.seekTo.connect(seeks.append)
+        at = QPoint(int(s.width() * 0.75), s.height() // 2)
+        assert abs(s.value_at(at) / s.maximum() - 0.75) < 0.03
+        QTest.mouseClick(s, Qt.MouseButton.LeftButton, pos=at)          # one click, not a page step
+        assert len(seeks) == 1 and abs(seeks[0] - 15.0) < 0.8
+        assert pump(app, 4, lambda: abs((c.engine.status().position or 0) - 15.5) < 1.5)
+        vol = w.player.volume
+        QTest.mouseClick(vol, Qt.MouseButton.LeftButton, pos=QPoint(int(vol.width() * 0.25), vol.height() // 2))
+        assert abs(vol.value() - 25) < 6                                  # the volume slider jumps too
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_search_suggestions_while_typing(app, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from tidalapo.providers.base import ArtistRef
+    from tidalapo.ui.chrome import suggestion_rows
+
+    hit = ArtistRef("tidal", "5", "Gen")
+    res = SearchResults(tracks=[TrackRef("tidal", "0", "Tone", "Gen")], artists=[hit], top_hit=hit)
+    assert [k for k, _v in suggestion_rows("ge", res)] == ["search", "ref", "ref"]     # top hit not repeated
+
+    files = {r: p for r, p in zip((44100, 48000), write_rate_set(tmp_path, rates=(44100, 48000), seconds=2.0))}
+    w, c, prov = make_window(app, tmp_path, files)
+    asked = []
+    real_suggest = prov.suggest
+    prov.suggest = lambda q, limit=4: (asked.append(q), real_suggest(q, limit))[1]
+    try:
+        prov.state = AuthState.LOGGED_IN
+        c.settings.recent_searches = ["older"]
+        tb = w.topbar
+        w.activateWindow()
+        tb.edit.setFocus()
+        assert pump(app, 2, lambda: tb.edit.hasFocus())
+        assert pump(app, 1, lambda: tb.suggestions_visible())
+        assert tb.popup().model.rows == [("header", "Recent searches"), ("recent", "older")]
+        QTest.keyClicks(tb.edit, "Ton")
+        assert pump(app, 3, lambda: len(tb.popup().model.rows) > 1 and tb.popup().model.rows[1][0] == "ref")
+        assert asked == ["Ton"]                                            # one request after typing settles
+        rows = tb.popup().model.rows
+        assert rows[0] == ("search", "Ton") and rows[1][1].title == "Tone 44100"
+        QTest.keyClick(tb.edit, Qt.Key.Key_Down)                           # "Search for ..."
+        QTest.keyClick(tb.edit, Qt.Key.Key_Down)                           # first track
+        QTest.keyClick(tb.edit, Qt.Key.Key_Return)
+        assert not tb.suggestions_visible()
+        assert pump(app, 8, lambda: c.queue.current() is not None and c.queue.current().id == "0")
+        assert c.settings.recent_searches[:2] == ["Ton", "older"]
+
+        tb.edit.setFocus()
+        tb.edit.clear()
+        assert pump(app, 1, lambda: tb.popup().model.rows[:2] == [("header", "Recent searches"), ("recent", "Ton")])
+        idx = tb.popup().model.index(2, 0)                                 # the x on "older"
+        r = tb.popup().view.visualRect(idx)
+        QTest.mouseClick(tb.popup().view.viewport(), Qt.MouseButton.LeftButton, pos=r.center().__class__(r.right() - 20, r.center().y()))
+        assert c.settings.recent_searches == ["Ton"]
+        QTest.keyClick(tb.edit, Qt.Key.Key_Escape)
+        assert not tb.suggestions_visible()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_last_song_queue_and_spot_come_back_after_restart(app, tmp_path):
+    files = {r: p for r, p in zip((44100, 48000), write_rate_set(tmp_path, rates=(44100, 48000), seconds=20.0))}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.add_local_paths([str(files[44100]), str(files[48000])])        # the first starts playing
+        assert pump(app, 8, lambda: c.is_playing() and (c.last_status.duration or 0) > 19)
+        c.queue.context = "Test mix"
+        c.seek(12.0)
+        assert pump(app, 4, lambda: abs((c.engine.status().position or 0) - 12.5) < 1.5)
+        c.toggle_play()                                                    # paused at ~12 s
+        assert pump(app, 2, lambda: c.engine.status().paused)
+    finally:
+        w.close()                                                          # closing remembers the session
+        pump(app, 0.3)
+    saved = c.settings.last_session
+    assert saved["queue"]["context"] == "Test mix" and len(saved["queue"]["tracks"]) == 2
+    assert abs(saved["position"] - 12.0) < 1.5
+
+    # next launch: same settings -> same queue and track, shown paused at the same spot
+    settings = c.settings
+    prov = FakeProvider(files)
+    c2 = Controller("null", settings, lambda l: MpvEngine(OutputSettings(ao="null"), l), prov,
+                    presets=PresetStore(tmp_path / "presets"))
+    w2 = MainWindow(c2)
+    w2.show()
+    try:
+        assert [t.id for t in c2.queue.items] == [str(files[44100]), str(files[48000])] and c2.queue.index == 0
+        assert not c2.engine.status().loaded and not c2.is_playing()      # nothing plays by itself
+        pump(app, 1)
+        assert not c2.engine.status().loaded
+        assert w2.player.title.text() == Path(files[44100]).stem and w2.player.source.text().endswith("Test mix")
+        assert w2.player.pos.text() == "0:12"
+        c2.toggle_play()                                                   # play: continues at ~12 s
+        assert pump(app, 8, lambda: c2.is_playing() and (c2.engine.status().position or 0) > 11)
+        assert c2.engine.status().position < 15
+    finally:
+        w2.close()
+        pump(app, 0.3)
+
+
+def test_quality_badge_turns_gold_for_hi_res(app):
+    from dataclasses import replace
+
+    from tidalapo.audio.engine import AudioFormat, EngineStatus, ExclusiveState
+    from tidalapo.ui.chrome import PlayerBar
+
+    bar = PlayerBar(100)
+    ok = replace(EngineStatus(OutputSettings()), loaded=True, rate=RateVerdict.MATCHED, exclusive=ExclusiveState.CONFIRMED)
+
+    def badge(bits, hz, **kw):
+        st = replace(ok, stream_info=StreamInfo(codec="FLAC", sample_rate=hz, bit_depth=bits, origin="tidal"),
+                     source=AudioFormat(samplerate=hz), **kw)
+        bar.update_status(st)
+        return bar.badge.text(), bar.badge.property("state")
+
+    assert badge(16, 44100) == ("16-bit 44.1kHz", "")                 # CD quality: teal
+    assert badge(24, 96000) == ("24-bit 96kHz", "hires")              # hi-res: gold
+    assert badge(24, 44100)[1] == "hires" and badge(16, 96000)[1] == "hires"
+    assert badge(24, 96000, exclusive=ExclusiveState.UNCONFIRMED)[1] == "warn"   # a warning still wins
+    assert badge(24, 192000, rate=RateVerdict.BLOCKED)[1] == "bad"
+    bar.close()
+
+
+def test_parametric_editor_offers_every_apo_filter_type(app, tmp_path):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QComboBox, QDoubleSpinBox
+
+    from tidalapo.eq.device_eq import PARAM_LABELS, ParamFilter
+    from tidalapo.ui.eq_editors import COL_Q, COL_TYPE
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        w.go("eq")
+        ed = w.eq_view.parametric
+        assert len(ed.more_btn.menu().actions()) == 7                 # LS, HS, LP, HP, BP, NO, AP
+        combo = None
+        for kind in ("LS", "NO", "LP", "BP", "AP", "HS"):
+            ed._add(kind)
+        assert [f.type for f in c.eq_state().param_filters()] == ["LS", "NO", "LP", "BP", "AP", "HS"]
+        combo = ed.table.cellWidget(0, COL_TYPE)
+        assert isinstance(combo, QComboBox) and combo.count() == len(PARAM_LABELS) == 12
+        slope = ed.table.cellWidget(0, COL_Q)
+        assert isinstance(slope, QDoubleSpinBox) and slope.suffix() == " dB/oct" and slope.value() == 12.0
+        assert not ed.table.cellWidget(2, COL_Q).isEnabled()           # LP: Butterworth, fixed Q
+        assert ed.table.cellWidget(1, COL_Q).value() == 10.0           # notch starts narrow
+
+        g = ed.graph
+        g.resize(900, 320)
+        pump(app, 0.2)
+        node = g._nodes()[0]
+        ev = QWheelEvent(QPointF(node), QPointF(g.mapToGlobal(node.toPoint())), QPoint(0, 0), QPoint(0, -240),
+                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(g, ev)                                  # scroll down on the LS shelf: gentler slope
+        assert pump(app, 1.5, lambda: c.eq_state().param_filters()[0].slope < 11.0)
+
+        combo.setCurrentIndex(list(PARAM_LABELS).index("PK"))          # change the type from the table
+        assert pump(app, 1, lambda: c.eq_state().param_filters()[0].type == "PK")
+        assert ed.table.cellWidget(0, COL_Q).suffix() == ""
+
+        # refilling the table (twice in a row, as set_param_filters + preamp do) leaves no old widgets behind
+        from PySide6.QtWidgets import QWidget
+
+        c.set_param_filters([ParamFilter("PK", 100.0 * i + 50, 1.0, 1.0) for i in range(7)])
+        c.set_mode_preamp(-3.0)
+        pump(app, 0.5)
+        t = ed.table
+        owned = set()
+        for r in range(t.rowCount()):
+            for col in range(t.columnCount()):
+                cw = t.cellWidget(r, col)
+                owned |= {id(cw)} | {id(x) for x in cw.findChildren(QWidget)}
+        strays = [x for x in t.viewport().findChildren(QDoubleSpinBox) if x.isVisible() and id(x) not in owned]
+        assert strays == []
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_line_out_bypasses_the_eq_per_device(app, tmp_path):
+    from tidalapo.eq.device_eq import ParamFilter
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=2.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.set_output(device="dac-a")
+        c.set_param_filters([ParamFilter("PK", 1000, 4, 1.0)])
+        c.add_local_paths([str(files[44100])], play_now=True)
+        assert pump(app, 8, lambda: c.last_status.loaded and c.last_status.eq_enabled)
+        menu = w._build_device_menu()                                      # the headphones button's menu
+        acts = {a.data(): a for a in menu.actions() if a.data() in ("phone", "line")}
+        assert acts["phone"].isChecked() and not acts["line"].isChecked()
+        acts["line"].trigger()
+        assert c.output_mode() == "line" and c.settings.output_mode == {"dac-a": "line"}
+        assert pump(app, 3, lambda: not c.last_status.eq_enabled)          # bypassed right away
+        assert c.eq_state().enabled and c.eq_label() == "Parametric" and not c.eq_active()   # EQ kept
+        assert "line out" in w.player.eq_btn.toolTip() and w.eq_view.output.currentIndex() == 1
+        assert not w.eq_view.line_note.isHidden() and "bypassed" in w.eq_view.state.text()
+        assert "Line out" in w._device_eq_text("dac-a")
+        c.set_param_filters([ParamFilter("PK", 1000, 6, 1.0)])             # editing in line out: saved, still off
+        pump(app, 0.5)
+        assert not c.last_status.eq_enabled
+        w._switch_device("dac-b")                                          # each device has its own mode
+        assert c.output_mode() == "phone"
+        w._switch_device("dac-a")
+        assert c.output_mode() == "line" and w.eq_view.output.currentIndex() == 1
+        w.eq_view.output.setCurrentIndex(0)                                 # phone out from the EQ page
+        assert c.output_mode() == "phone" and c.settings.output_mode == {}
+        assert pump(app, 8, lambda: c.last_status.loaded and c.last_status.eq_enabled)
+        assert c.eq_state().param_filters()[0].gain == 6 and w.eq_view.line_note.isHidden()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_po_lo_toggle_in_the_player_bar(app, tmp_path):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from tidalapo.eq.device_eq import ParamFilter
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=2.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.set_output(device="dac-a")
+        c.set_param_filters([ParamFilter("PK", 1000, 4, 1.0)])
+        t = w.player.out_mode
+        assert t.mode == "phone" and t.isVisible()
+        QTest.mouseClick(t, Qt.MouseButton.LeftButton, pos=QPoint(t.width() * 3 // 4, t.height() // 2))   # "LO"
+        assert c.output_mode() == "line" and t.mode == "line" and not c.eq_active()
+        assert w.eq_view.output.currentIndex() == 1                      # the EQ page follows
+        w.eq_view.output.setCurrentIndex(0)                               # and the pill follows the EQ page
+        assert t.mode == "phone" and c.eq_active()
+        QTest.mouseClick(t, Qt.MouseButton.LeftButton, pos=QPoint(t.width() * 3 // 4, t.height() // 2))
+        w._switch_device("dac-b")                                         # another device: its own mode
+        assert t.mode == "phone"
+        w._switch_device("dac-a")
+        assert t.mode == "line"
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_minimize_song_page_lyrics_icon_and_line_out_speaker(app, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
+
+    from tidalapo.ui import icons
+
+    assert icons._ICONS["lyrics"] != icons._ICONS["queue"] and "rect" in icons._ICONS["lyrics"]   # a microphone
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        w.go("eq")
+        w._now_playing("")
+        pump(app, 0.2)
+        page = w.now_page
+        assert w.current_page() is page and page.minimize.isVisible()
+        r = page.minimize.geometry()
+        assert r.right() > page.width() - 40 and r.top() < 40                  # top right corner
+        QTest.mouseClick(page.minimize, Qt.MouseButton.LeftButton)
+        assert w.current_page() is w.eq_page                                     # back where we were
+        w._now_playing("lyrics")
+        esc = [a for a in w.actions() if a.shortcut() == QKeySequence(Qt.Key.Key_Escape)]
+        assert len(esc) == 1
+        esc[0].trigger()
+        assert w.current_page() is w.eq_page
+        esc[0].trigger()                                                         # elsewhere Esc changes nothing
+        assert w.current_page() is w.eq_page
+
+        headphones = w.player.out_btn.icon().cacheKey()
+        c.set_output_mode("line")
+        assert "line out" in w.player.out_btn.toolTip() and w.player.out_btn.icon().cacheKey() != headphones
+        c.set_output_mode("phone")
+        assert w.player.out_btn.toolTip() == "Output device"
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_gold_accent_while_hi_res_plays(app, tmp_path):
+    from dataclasses import replace
+
+    from tidalapo.audio.engine import AudioFormat, EngineStatus, ExclusiveState
+    from tidalapo.ui import theme
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    bar = w.player
+    seen = []
+    bar.accentChanged.connect(seen.append)
+    ok = replace(EngineStatus(OutputSettings()), loaded=True, rate=RateVerdict.MATCHED,
+                 exclusive=ExclusiveState.CONFIRMED)
+
+    def status(bits, hz, **kw):
+        return replace(ok, stream_info=StreamInfo(codec="FLAC", sample_rate=hz, bit_depth=bits, origin="tidal"),
+                       source=AudioFormat(samplerate=hz), **kw)
+
+    try:
+        assert theme.ACCENT == theme.TEAL
+        bar.update_status(status(24, 96000))                                   # verified hi-res: gold
+        assert seen == [True] and theme.ACCENT == theme.GOLD
+        checked = "QCheckBox::indicator:checked {{ background: {}".format
+        assert checked(theme.GOLD) in app.styleSheet() and app.palette().highlight().color().name() == theme.GOLD
+        bar.update_status(status(16, 44100, rate=RateVerdict.PENDING))         # next track still opening: stays
+        assert seen == [True] and theme.is_gold()
+        bar.update_status(status(16, 44100))                                   # verified CD quality: teal again
+        assert seen == [True, False] and theme.ACCENT == theme.TEAL and checked(theme.TEAL) in app.styleSheet()
+        bar.update_status(status(24, 192000, exclusive=ExclusiveState.UNCONFIRMED))   # hi-res but a warning
+        assert seen == [True, False] and not theme.is_gold()
+    finally:
+        w._set_accent(False)
+        w.close()
+        pump(app, 0.3)
+
+
+def test_image_loader_order_and_stand_in(app):
+    from PySide6.QtGui import QColor, QImage
+
+    from tidalapo.ui import images
+
+    ld = images.ImageLoader()
+    sent = []
+    ld._send = lambda url: (sent.append(url), setattr(ld, "_inflight", ld._inflight + 1))
+    thumbs = [f"https://resources.tidal.com/images/a/b/c{i}/160x160.jpg" for i in range(12)]
+    for u in thumbs:
+        assert ld.get(u, 42, 4) is None
+    assert sent == thumbs[:images.MAX_INFLIGHT]               # at most 8 at once ...
+    assert list(ld._waiting) == thumbs[images.MAX_INFLIGHT:][::-1]   # ... the rest newest first
+
+    # the song page wants the 640 px cover of something whose 160 px version is already here
+    small = "https://resources.tidal.com/images/x/y/z/160x160.jpg"
+    big = small.replace("160x160", "640x640")
+    img = QImage(160, 160, QImage.Format.Format_ARGB32)
+    img.fill(QColor("#c0392b"))
+    ld._images[small] = img
+    ld._variants[images.image_base(small)] = small
+    pm = ld.get(big, 440, 10)
+    assert pm is not None and pm.width() >= 440                # shown at once, scaled up
+    assert big in sent                                         # big covers skip the line
+    assert ld.get(big, 440, 10) is pm                          # the stand-in is scaled only once
+
+    ld.prefetch([thumbs[0], "https://resources.tidal.com/images/p/q/r/640x640.jpg"])
+    assert ld._waiting[-1].endswith("/p/q/r/640x640.jpg")      # prefetch waits behind what's on screen
+
+
+def test_shuffle_starts_on_a_random_song(app, tmp_path, monkeypatch):
+    from tidalapo.ui.pages import _shuffle_play
+    from tidalapo.ui.widgets import TrackTable
+
+    tracks = [TrackRef("tidal", str(i), f"T{i}", "A", "B", 60.0) for i in range(20)]
+    table = TrackTable(show_added=False)
+    table.set_tracks(tracks)
+    starts, modes = [], []
+
+    class C:
+        def set_shuffle(self, on):
+            modes.append(on)
+
+    table.playRequested.connect(lambda ts, i: starts.append(i))
+    for _ in range(12):
+        _shuffle_play(C(), table)
+    assert modes == [True] * 12 and len(set(starts)) > 1 and any(s != 0 for s in starts)
+
+    # cards / menus (play_ref with shuffle): same idea, through the real controller and queue
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        monkeypatch.setattr("random.randrange", lambda n: n - 1)       # "random" = the last track
+        played = []
+        c.play_tracks = lambda ts, i, ctx="": played.append((len(ts), i))
+        c.tracks_for = lambda ref: (tracks, "Mix")
+        c.play_ref(object(), shuffle=True)
+        assert pump(app, 3, lambda: played == [(20, 19)]) and c.queue.shuffled
+    finally:
+        c.set_shuffle(False)
+        w.close()
+        pump(app, 0.3)
+
+
+def test_zoom_keys_reopen_the_app_at_the_new_size(app, tmp_path, monkeypatch):
+    from PySide6.QtCore import QProcess
+
+    from tidalapo.app import relaunch_argv
+
+    argv = relaunch_argv(["--resume"])
+    assert argv[-1] == "--resume" and argv[1].endswith("launch_tidalapo.pyw")
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    started = []
+    monkeypatch.setattr(QProcess, "startDetached", staticmethod(lambda prog, args: started.append([prog, *args])))
+    monkeypatch.setattr(QApplication, "quit", staticmethod(lambda: started.append("quit")))
+    w.zoom(+1)
+    w.zoom(+1)                                         # two presses: one restart, at 120 %
+    assert w._zoom_timer.isActive() and w._zoom_target == 1.2
+    w.zoom(0)                                          # Ctrl 0: back to 100 % = what is running: nothing to do
+    assert not w._zoom_timer.isActive()
+    w.zoom(-1)
+    w._zoom_timer.stop()
+    w._apply_zoom()                                    # (what the timer does)
+    pump(app, 0.3)
+    assert c.settings.ui_scale == 0.9 and c.settings.window_geometry
+    assert started and started[0][1].endswith("launch_tidalapo.pyw") and started[-1] == "quit"
+
+
+def test_artist_popular_tracks_view_all(app, tmp_path):
+    from tidalapo.providers.base import ArtistPage, ArtistRef
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, prov = make_window(app, tmp_path, files)
+    tracks = [TrackRef("tidal", str(i), f"Hit {i}", "A", "B", 180.0) for i in range(12)]
+    prov.artist_page = lambda aid: ArtistPage(ArtistRef("tidal", aid, "A"), top_tracks=tracks)
+    try:
+        prov.state = AuthState.LOGGED_IN
+        w.open(ArtistRef("tidal", "7", "A"))
+        page = w.current_page()
+        assert pump(app, 3, lambda: page.top.source.rowCount() == 12)
+        five = page.top.height()
+        assert page.view_all.isVisibleTo(page) and page.view_all.text() == "View all"
+        page.view_all.click()
+        assert page.top.height() > five * 2 and page.view_all.text() == "Show less"
+        page.view_all.click()
+        assert page.top.height() == five
+        assert len(page.top.visible_tracks()) == 12             # Play / Shuffle still use all of them
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_narrow_window_layout(app, tmp_path):
+    from tidalapo.ui.widgets import COL_ADDED, COL_ALBUM, TrackTable
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        c.settings.queue_visible = True
+        w.resize(1600, 900)
+        pump(app, 0.3)
+        assert not w.sidebar.compact and w.queue_panel.isVisible()
+        w.resize(960, 640)                                       # half of a 1080p screen
+        pump(app, 0.3)
+        assert (w.width(), w.height()) == (960, 640)
+        assert w.sidebar.compact and w.sidebar.width() == 72
+        assert not w.queue_panel.isVisible() and c.settings.queue_visible   # stepped aside, still wanted
+        w.player.queueToggled.emit(True)                         # the queue button still opens it
+        pump(app, 0.3)
+        assert w.queue_panel.isVisible()
+        w.resize(1600, 900)
+        pump(app, 0.3)
+        assert not w.sidebar.compact and w.queue_panel.isVisible()
+        assert not w.player.volume.isHidden()
+        w.resize(960, 640)
+        pump(app, 0.3)
+        assert w.player.volume.isHidden()                        # the volume slider folds away when narrow
+
+        t = TrackTable(show_added=True)
+        t.set_tracks([TrackRef("tidal", "1", "Song", "A", "B", 60.0)])
+        t.resize(1000, 300)
+        t.show()
+        pump(app, 0.1)
+        assert not t.isColumnHidden(COL_ADDED) and not t.isColumnHidden(COL_ALBUM)
+        t.resize(700, 300)
+        pump(app, 0.1)
+        assert t.isColumnHidden(COL_ADDED) and not t.isColumnHidden(COL_ALBUM)
+        t.resize(560, 300)
+        pump(app, 0.1)
+        assert t.isColumnHidden(COL_ALBUM)
+        t.close()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_player_bar_is_glass_over_the_page(app, tmp_path):
+    from PySide6.QtCore import Qt
+
+    from tidalapo.ui import theme
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        w.resize(1300, 800)
+        pump(app, 0.3)
+        root, bar = w.centralWidget(), w.player
+        assert bar.parent() is root and bar.geometry().bottom() == root.height() - 1
+        assert w.body.geometry().bottom() == root.height() - 1           # the page runs on under the bar
+        assert bar.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        bar._glass_timer.stop()
+        bar._glass_at = 0.0
+        bar._grab_glass()                                                 # the page behind, blurred
+        assert bar._glass is not None and not bar._glass_dirty
+        assert abs(bar._glass_src.height() * bar.GLASS_SCALE - bar.height()) <= bar.GLASS_SCALE
+        page = w.current_page()
+        sa = getattr(page, "scroll", None)
+        if sa is not None:                                                # scrolling re-takes the glass
+            sa.verticalScrollBar().valueChanged.emit(5)
+            assert bar._glass_dirty
+            assert page.body.layout().contentsMargins().bottom() >= theme.PLAYER_H   # room at the end
+        w._now_playing("lyrics")                                          # song page: no glass, stops above
+        pump(app, 0.2)
+        assert not bar.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        assert w.body.geometry().bottom() == root.height() - 1 - bar.height()
+        w.close_now_playing()
+        pump(app, 0.2)
+        assert bar.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        assert w.body.geometry().bottom() == root.height() - 1
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_lists_scroll_clear_of_the_bar_and_cards_fill_the_width(app):
+    from tidalapo.providers.base import AlbumRef, PlaylistRef
+    from tidalapo.ui.widgets import CardView, RoomListView, card_lines
+
+    from PySide6.QtCore import QStringListModel
+
+    v = RoomListView()
+    v.setModel(QStringListModel([f"row {i}" for i in range(40)]))
+    v.setVerticalScrollMode(v.ScrollMode.ScrollPerPixel)
+    v.resize(200, 300)
+    v.show()
+    pump(app, 0.2)
+    natural = v.verticalScrollBar().maximum()
+    v.set_bottom_room(88)
+    pump(app, 0.2)
+    assert v.verticalScrollBar().maximum() == natural + 88
+    v.close()
+
+    albums = [AlbumRef("tidal", str(i), f"Album {i}", "A") for i in range(10)]
+    shelf = CardView(card=160, shelf=True)
+    shelf.set_items(albums)
+    for width in (1300, 1640, 1960):                     # e.g. the queue closing: the cards fill the row
+        shelf.resize(width, 300)
+        shelf.fill_width()
+        slot = shelf.gridSize().width()
+        n = min(10, max(1, (shelf._room() - 1) // (160 + CardView.GAP)))
+        assert shelf.card >= 160 and 0 <= (shelf._room() - 1) - n * slot < n
+    shelf.resize(4000, 300)                               # only 10 items: larger cards, but not huge
+    shelf.fill_width()
+    assert shelf.card == int(160 * CardView.MAX_GROW)
+
+    grid = CardView(card=180, details=True)
+    grid.set_items(albums * 3)
+    grid.resize(1312, 700)
+    grid.show()
+    pump(app, 0.2)
+    xs = {grid.visualRect(grid.model().index(i, 0)).x() for i in range(12)}
+    assert len(xs) == 6                                   # 6 columns: no column's worth of empty space
+    grid.close()
+
+    tiles = CardView(card=360, tiles=True)                # home page shortcuts: side by side, never stacked
+    tiles.set_items(albums[:4])
+    tiles.fit_height()
+    for width in (890, 1000, 1500):
+        tiles.resize(width, 200)
+        tiles.show()
+        pump(app, 0.1)
+        per_row = len({tiles.visualRect(tiles.model().index(i, 0)).x() for i in range(4)})
+        rows = (4 + per_row - 1) // per_row
+        assert per_row == min(4, max(1, (width - 1) // 360))
+        assert tiles.height() >= rows * tiles.gridSize().height()          # every row fits (none cut off)
+    tiles.close()
+
+    # a playlist without an owner shows its track count once, not "50 tracks" over "50 TRACKS"
+    assert card_lines(PlaylistRef("tidal", "1", "24/192", num_tracks=50), True) == ("", "50 TRACKS")
+    assert card_lines(PlaylistRef("tidal", "1", "24/192", "Maatta", 51), True) == ("Maatta", "51 TRACKS")
+    assert card_lines(PlaylistRef("tidal", "1", "24/192", num_tracks=50), False) == ("50 tracks", "")
+
+
+def test_cover_tilt_follows_the_cursor_at_once(app):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from tidalapo.ui.pages import _Cover
+
+    cov = _Cover(400)
+    cov.show()
+    pump(app, 0.1)
+    ev = QMouseEvent(QEvent.Type.MouseMove, QPointF(390, 200), QPointF(390, 200), Qt.MouseButton.NoButton,
+                     Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+    cov.mouseMoveEvent(ev)
+    assert cov._ry < -2.0                    # leaning already, before any timer tick
+    pump(app, 0.6)
+    assert cov._ry == cov._ty and not cov._tick.isActive()   # caught up, then idle until the cursor moves
+    cov.leaveEvent(QEvent(QEvent.Type.Leave))
+    pump(app, 1.0)
+    assert cov._rx == cov._ry == 0.0 and not cov._tick.isActive()
+    cov.close()
+
+
+def test_logo_turns_gold_while_hi_res_plays(app, tmp_path):
+    from tidalapo.ui import icons, theme
+
+    assert theme.GOLD in icons.logo_svg(True) and theme.GOLD not in icons.logo_svg(False)
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        before = w.sidebar._logo.pixmap().toImage()
+        w._set_accent(True)
+        assert w.sidebar._logo.pixmap().toImage() != before
+        assert w.windowIcon().cacheKey() == icons.app_icon(True).cacheKey()
+        w._set_accent(False)
+        assert w.windowIcon().cacheKey() == icons.app_icon(False).cacheKey()
+    finally:
+        w._set_accent(False)
+        w.close()
+        pump(app, 0.3)

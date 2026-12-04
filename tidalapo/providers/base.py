@@ -74,10 +74,48 @@ class TrackRef:
     explicit: bool = field(default=False, compare=False)
     date_added: datetime | None = field(default=None, compare=False)
     available: bool = field(default=True, compare=False)
+    #: Every credited artist as (id, name), main artist first (``artist`` is their names joined).
+    artists: tuple[tuple[str, str], ...] = field(default=(), compare=False)
 
     @property
     def display(self) -> str:
         return f"{self.artist} - {self.title}" if self.artist else self.title
+
+    def artist_links(self) -> list[tuple[str | None, str]]:
+        """(artist id or None, name) for each credited artist - what artist links are made of."""
+        if self.artists:
+            return [(aid or None, name) for aid, name in self.artists]
+        return [(self.artist_id, self.artist)] if self.artist else []
+
+
+_TRACK_TEXT = ("provider", "id", "title", "artist", "album", "quality_hint", "album_id", "artist_id", "cover")
+
+
+def track_to_dict(t: TrackRef) -> dict[str, Any]:
+    """A TrackRef as plain JSON data (to remember the queue between runs). Empty fields are left out."""
+    d: dict[str, Any] = {k: getattr(t, k) for k in _TRACK_TEXT if getattr(t, k)}
+    if t.duration:
+        d["duration"] = float(t.duration)
+    if t.explicit:
+        d["explicit"] = True
+    if not t.available:
+        d["available"] = False
+    if t.artists:
+        d["artists"] = [[aid, name] for aid, name in t.artists]
+    return d
+
+
+def track_from_dict(d: Any) -> TrackRef | None:
+    """track_to_dict() back to a TrackRef; None for anything malformed."""
+    if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d.get(k) for k in ("provider", "id")):
+        return None
+    text = {k: d[k] for k in _TRACK_TEXT if isinstance(d.get(k), str)}
+    text.setdefault("title", text["id"])
+    duration = d.get("duration")
+    artists = tuple((str(a[0]), str(a[1])) for a in d.get("artists") or []
+                    if isinstance(a, (list, tuple)) and len(a) == 2)
+    return TrackRef(**text, duration=float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+                    explicit=d.get("explicit") is True, available=d.get("available") is not False, artists=artists)
 
 
 @dataclass(frozen=True)
@@ -191,6 +229,8 @@ class SearchResults:
     albums: list[AlbumRef] = field(default_factory=list)
     playlists: list[PlaylistRef] = field(default_factory=list)
     artists: list[ArtistRef] = field(default_factory=list)
+    #: The service's single best match (any of the kinds above), when it names one.
+    top_hit: Any = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +270,10 @@ class StreamingProvider(ABC):
 
     @abstractmethod
     def search(self, query: str, limit: int = 25) -> SearchResults: ...
+
+    def suggest(self, query: str, limit: int = 4) -> SearchResults:
+        """Quick, small results while the user is still typing."""
+        return self.search(query, limit)
 
     @abstractmethod
     def album_tracks(self, album_id: str) -> list[TrackRef]: ...

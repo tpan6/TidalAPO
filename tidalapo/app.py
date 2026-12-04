@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+from pathlib import Path
 
 from tidalapo import __version__
 from tidalapo.logsafe import setup_logging
@@ -68,14 +70,56 @@ def style_app(app, online_images: bool = True) -> None:
 
 def set_windows_app_id() -> None:
     """Own taskbar identity (icon + grouping) instead of python's when started via pythonw."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
+    from tidalapo import winshell
 
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TidalAPO.Player")
-    except Exception:  # pragma: no cover - cosmetic only
-        pass
+    winshell.set_process_app_id()
+
+
+def apply_ui_scale() -> float:
+    """Ctrl + / Ctrl -: the saved size of everything, as Qt's scale factor. Must run before QApplication
+    exists; an explicit QT_SCALE_FACTOR in the environment wins."""
+    from tidalapo.settings import AppSettings
+
+    scale = AppSettings.load().ui_scale
+    if "QT_SCALE_FACTOR" not in os.environ and abs(scale - 1.0) > 0.001:
+        os.environ["QT_SCALE_FACTOR"] = f"{scale:.2f}"
+    try:
+        return float(os.environ.get("QT_SCALE_FACTOR", "1"))
+    except ValueError:
+        return 1.0
+
+
+def relaunch_argv(extra: list[str]) -> list[str]:
+    """The command line that starts this same TidalAPO again (frozen build or source checkout)."""
+    args = [a for a in sys.argv[1:] if a != "--resume"] + extra
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    python = Path(sys.executable)
+    pythonw = python.with_name("pythonw.exe")
+    exe = pythonw if sys.platform == "win32" and pythonw.exists() else python
+    launcher = Path(__file__).resolve().parent.parent / "packaging" / "launch_tidalapo.pyw"
+    return [str(exe), str(launcher), *args]
+
+
+def record_crashes(folder: Path) -> None:
+    """Started without a console (pythonw, the frozen .exe, the Dock), Python's error output goes nowhere.
+    Send it to the log instead: errors in Qt callbacks (sys.excepthook) and hard crashes (faulthandler,
+    written to crash.log), so a window that never appears still leaves a trace."""
+    import faulthandler
+
+    def hook(kind, value, tb) -> None:
+        log.error("unhandled error", exc_info=(kind, value, tb))
+
+    sys.excepthook = hook
+    try:
+        global _crash_file
+        _crash_file = open(folder / "crash.log", "a", encoding="utf-8")   # kept open for faulthandler
+        faulthandler.enable(_crash_file)
+    except OSError:
+        log.debug("crash log unavailable", exc_info=True)
+
+
+_crash_file = None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -83,13 +127,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ao", default=default_ao(), help="mpv audio output (default: wasapi on Windows)")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("--stamp-shortcut", nargs="+", metavar="LNK", help=argparse.SUPPRESS)  # create_shortcuts.ps1
+    ap.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)   # zoom restart: keep playing
     args = ap.parse_args(argv)
+    if args.stamp_shortcut:
+        from tidalapo import winshell
+
+        return 0 if all(winshell.stamp_shortcut(p) for p in args.stamp_shortcut) else 1
     setup_logging(logs_dir(), logging.DEBUG if args.debug else logging.INFO)
+    record_crashes(logs_dir())
     log.info("TidalAPO %s starting (ao=%s)", __version__, args.ao)
 
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     set_windows_app_id()
+    apply_ui_scale()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("TidalAPO")
     style_app(app)
@@ -99,10 +151,22 @@ def main(argv: list[str] | None = None) -> int:
         log.exception("startup failed")
         QMessageBox.critical(None, "TidalAPO", f"Startup failed:\n{exc}")
         return 1
-    from tidalapo.ui.main_window import MainWindow
+    try:
+        from tidalapo.ui.main_window import MainWindow
 
-    window = MainWindow(controller)
-    window.show()
+        window = MainWindow(controller)
+        window.show()
+    except Exception as exc:
+        log.exception("could not open the window")
+        QMessageBox.critical(None, "TidalAPO", f"TidalAPO could not open its window:\n{exc}\n\n"
+                             f"Details are in {logs_dir() / 'tidalapo.log'}")
+        controller.shutdown()
+        return 1
+    from tidalapo import winshell
+
+    winshell.set_window_identity(int(window.winId()))   # taskbar: "TidalAPO", its icon, pins TidalAPO itself
+    if args.resume and (controller.settings.last_session or {}).get("playing"):
+        controller.resume_playback_when_ready()
     return app.exec()
 
 
