@@ -248,7 +248,8 @@ class MainWindow(QMainWindow):
         # Ctrl + / Ctrl - / Ctrl 0 (Cmd on macOS): the size of everything
         for seq, step in ((QKeySequence.StandardKey.ZoomIn, 1), (QKeySequence("Ctrl+="), 1),
                           (QKeySequence.StandardKey.ZoomOut, -1), (QKeySequence("Ctrl+0"), 0)):
-            self._shortcut(QKeySequence(seq), lambda s=step: self.zoom(s), Qt.ShortcutContext.WindowShortcut)
+            # (QAction.triggered passes "checked": keep it out of the step)
+            self._shortcut(QKeySequence(seq), lambda _c=False, s=step: self.zoom(s), Qt.ShortcutContext.WindowShortcut)
         self._zoom_target = self._zoom_running = _running_scale()
         self._zoom_timer = QTimer(self)
         self._zoom_timer.setSingleShot(True)

@@ -1009,6 +1009,20 @@ def test_zoom_keys_reopen_the_app_at_the_new_size(app, tmp_path, monkeypatch):
     started = []
     monkeypatch.setattr(QProcess, "startDetached", staticmethod(lambda prog, args: started.append([prog, *args])))
     monkeypatch.setattr(QApplication, "quit", staticmethod(lambda: started.append("quit")))
+
+    def press(keys):                                   # through the real key actions (as the keyboard does)
+        from PySide6.QtGui import QKeySequence
+
+        for a in w.actions():
+            if any(sc.matches(QKeySequence(keys)) == QKeySequence.SequenceMatch.ExactMatch for sc in a.shortcuts()):
+                a.trigger()
+                return
+        raise AssertionError(f"no action for {keys}")
+
+    press("Ctrl+=")
+    assert w._zoom_target == 1.1 and w._zoom_timer.isActive()      # (not reset to 100 %)
+    press("Ctrl+-")
+    assert w._zoom_target == 1.0 and not w._zoom_timer.isActive()
     w.zoom(+1)
     w.zoom(+1)                                         # two presses: one restart, at 120 %
     assert w._zoom_timer.isActive() and w._zoom_target == 1.2
