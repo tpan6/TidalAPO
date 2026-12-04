@@ -146,8 +146,8 @@ def pump(app, seconds, until=None):
     return until() if until else True
 
 
-def make_window(app, tmp_path, files, extra=None, monkeypatch=None):
-    settings = AppSettings()
+def make_window(app, tmp_path, files, extra=None, monkeypatch=None, **settings_fields):
+    settings = AppSettings(**settings_fields)
     prov = FakeProvider(files)
 
     def factory(listener):
@@ -1239,3 +1239,61 @@ def test_logo_turns_gold_while_hi_res_plays(app, tmp_path):
         w._set_accent(False)
         w.close()
         pump(app, 0.3)
+
+
+def test_window_survives_messages_while_it_is_being_built(app, tmp_path, monkeypatch):
+    """Windows may send the new window messages (nativeEvent, changeEvent) before __init__ is done; the
+    taskbar buttons must already exist then. ('MainWindow' object has no attribute 'taskbar' stopped the app
+    from opening.)"""
+    import ctypes
+
+    from shiboken6 import VoidPtr
+
+    from tidalapo.ui.main_window import MainWindow
+
+    msg = (ctypes.c_size_t * 6)()                   # a MSG with message = 0 (WM_NULL)
+    ptr = VoidPtr(ctypes.addressof(msg))            # (what Qt passes)
+    seen = []
+    real_restore = MainWindow.restoreGeometry
+
+    def restore(self, data):                        # the point where the native window gets created
+        seen.append(hasattr(self, "taskbar"))
+        assert self.nativeEvent(b"windows_generic_MSG", ptr)[0] is False
+        return real_restore(self, data)
+
+    monkeypatch.setattr(MainWindow, "restoreGeometry", restore)
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    geometry = "AdnQywADAAAAAAAIAAAAAAAABfcAAAPeAAAACAAAAB8AAAX3AAAD3gAAAAAAAAAACgAAAAAIAAAAHwAABfcAAAPe"
+    w, c, _ = make_window(app, tmp_path, files, window_geometry=geometry)
+    try:
+        assert seen == [True] and w._ready
+        bare = MainWindow.__new__(MainWindow)       # no attributes at all yet: still no error
+        QMainWindow_init = super(MainWindow, bare).__init__
+        QMainWindow_init()
+        assert MainWindow.nativeEvent(bare, b"windows_generic_MSG", ptr)[0] is False
+        bare.deleteLater()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_deleted_cards_stop_listening_for_artwork(app):
+    import sys
+
+    import shiboken6
+
+    from tidalapo.ui import images
+    from tidalapo.ui.widgets import CardView, TrackTable
+
+    errors = []
+    old_hook = sys.excepthook
+    sys.excepthook = lambda *a: errors.append(a[1])
+    try:
+        views = [CardView(card=160, shelf=True), TrackTable(show_added=False)]
+        for v in views:
+            shiboken6.delete(v)                      # (what a page being closed does to them)
+        images.get_loader().loaded.emit("https://resources.tidal.com/images/a/b/c/160x160.jpg")
+        pump(app, 0.1)
+        assert not errors
+    finally:
+        sys.excepthook = old_hook

@@ -139,6 +139,10 @@ class MainWindow(QMainWindow):
     def __init__(self, controller: Controller) -> None:
         super().__init__()
         self.c = controller
+        self._ready = False                     # True once built (Qt may call handlers below before that)
+        # previous / play-pause / next on the taskbar thumbnail (Windows) or the Dock menu (macOS). First:
+        # Windows can send the window messages (nativeEvent) while the rest of it is still being built.
+        self.taskbar = TaskbarControls(self, controller.previous, controller.toggle_play, lambda: controller.next())
         app = QApplication.instance()
         if app is not None and not app.styleSheet():
             app.setStyleSheet(theme.STYLE)
@@ -262,8 +266,6 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(QByteArray.fromBase64(controller.settings.window_geometry.encode()))
 
         self._connect()
-        # previous / play-pause / next on the taskbar thumbnail (Windows) or the Dock menu (macOS)
-        self.taskbar = TaskbarControls(self, self.c.previous, self.c.toggle_play, lambda: self.c.next())
         QTimer.singleShot(1500, lambda: self.taskbar.added or self.taskbar.add_buttons())
         self.output_panel.set_requested(controller.settings.exclusive, controller.settings.allow_resampling)
         self.output_panel.set_devices(controller.devices or controller.engine.devices(), controller.settings.device)
@@ -280,6 +282,7 @@ class MainWindow(QMainWindow):
         self._on_queue()
         self.go("home")
         QTimer.singleShot(0, controller.restore_tidal)
+        self._ready = True
 
     def _unless_typing(self, fn: Callable[[], Any], in_text: Callable[[QLineEdit], Any]) -> Callable[[], None]:
         """Run *fn*, except while a text box has focus: there the key keeps its usual meaning (*in_text*)."""
@@ -460,6 +463,8 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, e) -> None:  # noqa: N802
         super().changeEvent(e)
+        if not getattr(self, "_ready", False):
+            return
         if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             self.c.sync()          # back in the window: pick up edits made in the TIDAL app (throttled)
 
@@ -1125,6 +1130,8 @@ class MainWindow(QMainWindow):
         self.close()
 
     def nativeEvent(self, event_type, message):  # noqa: N802 - Qt API: taskbar thumbnail button clicks
-        if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG"                 and self.taskbar.native_event(int(message)):
+        tb = getattr(self, "taskbar", None)         # (none yet in the first messages of a new window)
+        if tb is not None and sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG" \
+                and tb.native_event(int(message)):
             return True, 0
         return super().nativeEvent(event_type, message)
