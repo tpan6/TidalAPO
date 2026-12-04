@@ -124,3 +124,27 @@ def test_output_mode_setting_is_validated(tmp_path):
     assert AppSettings.load(p).output_mode == {"wasapi/{k11}": "line"}
     p.write_text(json.dumps({"output_mode": "junk"}))
     assert AppSettings.load(p).output_mode == {}
+
+
+def test_zoom_setting_replaces_the_scale_left_by_our_own_restart(tmp_path, monkeypatch):
+    """A zoom restart inherits the old process's environment: its QT_SCALE_FACTOR must not stick."""
+    from tidalapo import app
+    from tidalapo.settings import AppSettings
+
+    monkeypatch.setenv("TIDALAPO_DATA_DIR", str(tmp_path))
+    for var in ("QT_SCALE_FACTOR", app.SCALE_MARK):
+        monkeypatch.delenv(var, raising=False)
+
+    def run(scale, **env):
+        s = AppSettings()
+        s.ui_scale = scale
+        s.save()
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        return app.apply_ui_scale()
+
+    assert run(1.1) == 1.1                                          # first zoom: 110 %
+    assert run(1.2) == 1.2                                          # restarted from the 110 % run: 120 %
+    assert run(1.0) == 1.0 and "QT_SCALE_FACTOR" not in __import__("os").environ   # Ctrl 0: back to 100 %
+    monkeypatch.setenv("QT_SCALE_FACTOR", "1.5")                     # set by the user: theirs wins
+    assert run(1.2) == 1.5

@@ -75,14 +75,22 @@ def set_windows_app_id() -> None:
     winshell.set_process_app_id()
 
 
+#: Marks a QT_SCALE_FACTOR that TidalAPO set itself (from the zoom setting), as opposed to one the user set.
+SCALE_MARK = "TIDALAPO_UI_SCALE"
+
+
 def apply_ui_scale() -> float:
     """Ctrl + / Ctrl -: the saved size of everything, as Qt's scale factor. Must run before QApplication
-    exists; an explicit QT_SCALE_FACTOR in the environment wins."""
+    exists. A QT_SCALE_FACTOR the user set in the environment wins; one left by our own previous run (a
+    zoom restart inherits the old process's environment) is replaced by the new setting."""
     from tidalapo.settings import AppSettings
 
+    if os.environ.pop(SCALE_MARK, None) is not None:
+        os.environ.pop("QT_SCALE_FACTOR", None)
     scale = AppSettings.load().ui_scale
     if "QT_SCALE_FACTOR" not in os.environ and abs(scale - 1.0) > 0.001:
         os.environ["QT_SCALE_FACTOR"] = f"{scale:.2f}"
+        os.environ[SCALE_MARK] = "1"
     try:
         return float(os.environ.get("QT_SCALE_FACTOR", "1"))
     except ValueError:
@@ -136,12 +144,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(winshell.stamp_shortcut(p) for p in args.stamp_shortcut) else 1
     setup_logging(logs_dir(), logging.DEBUG if args.debug else logging.INFO)
     record_crashes(logs_dir())
-    log.info("TidalAPO %s starting (ao=%s)", __version__, args.ao)
 
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     set_windows_app_id()
-    apply_ui_scale()
+    scale = apply_ui_scale()
+    log.info("TidalAPO %s starting (ao=%s, zoom %d %%)", __version__, args.ao, round(scale * 100))
     app = QApplication(sys.argv[:1])
     app.setApplicationName("TidalAPO")
     style_app(app)
