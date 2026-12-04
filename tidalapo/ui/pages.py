@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
@@ -39,11 +39,14 @@ from . import icons, images, theme
 from .widgets import (
     Backdrop,
     CardView,
+    FlowLayout,
+    LinkLine,
     Shelf,
     TrackTable,
     animate_scroll,
     fmt_total,
     label,
+    leave_room,
     quality_label,
     smooth,
     tool_button,
@@ -53,7 +56,10 @@ if TYPE_CHECKING:  # pragma: no cover
     from .main_window import MainWindow
 
 MARGINS = (32, 20, 32, 16)
-LYRIC_DIM = "#5f5f5f"
+#: Bottom margin of a scrolling page: the player bar floats over the page's end, so the last row can be
+#: scrolled clear of it.
+END_ROOM = MARGINS[3] + theme.PLAYER_H
+LYRIC_DIM = "#73ffffff"     # translucent white (ARGB): reads well on any artwork colour
 
 
 class Page(QWidget):
@@ -130,6 +136,16 @@ def _filter_edit(placeholder: str) -> QLineEdit:
     return e
 
 
+def _shuffle_play(c, table: TrackTable) -> None:
+    """Shuffle button: shuffle on, starting from a random song (not always the first one)."""
+    import random
+
+    n = len(table.visible_tracks())
+    if n:
+        c.set_shuffle(True)
+        table.play_row(random.randrange(n))
+
+
 def _play_buttons() -> tuple[QPushButton, QPushButton]:
     play = QPushButton("  Play")
     play.setObjectName("bigPrimary")
@@ -160,12 +176,115 @@ def _action(icon_name: str, text: str) -> QWidget:
 
 
 class _Cover(QLabel):
-    def __init__(self, size: int, radius: float = 8.0, kind: str = "album") -> None:
+    """Cover art. With *tilt*, it leans toward the cursor around its centre - the part under the cursor is
+    pushed in, with a soft light there - and eases back flat when the cursor leaves."""
+
+    TILT_DEG = 9.0
+
+    def __init__(self, size: int, radius: float = 8.0, kind: str = "album", tilt: bool = True) -> None:
         super().__init__()
         self.size_, self.radius, self.kind, self.url = size, radius, kind, None
         self.setFixedSize(size, size)
         self.setPixmap(images.placeholder(size, kind, radius))
         images.get_loader().loaded.connect(self._maybe)
+        self.tilt = tilt
+        self._base_radius = radius
+        self._rx = self._ry = 0.0          # current angles (degrees)
+        self._tx = self._ty = 0.0          # target angles
+        self._light: QPointF | None = None
+        self._light_a = 0.0                # light strength 0..1 (fades in / out)
+        self._hover = False
+        self._tick = QTimer(self)
+        self._tick.setTimerType(Qt.TimerType.PreciseTimer)   # (a coarse timer on Windows steps at 15.6 ms)
+        self._tick.setInterval(7)
+        self._tick.timeout.connect(self._step)
+        self._clock = QElapsedTimer()
+        if tilt:
+            self.setMouseTracking(True)
+
+    # How quickly the cover follows (seconds to cover ~63 % of the way): almost at once under the cursor,
+    # a softer settle when the cursor leaves.
+    FOLLOW, SETTLE, LIGHT = 0.028, 0.11, 0.05
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        super().mouseMoveEvent(e)
+        if not self.tilt:
+            return
+        pos = e.position()
+        dx = max(-1.0, min(1.0, (pos.x() - self.width() / 2) / (self.width() / 2)))
+        dy = max(-1.0, min(1.0, (pos.y() - self.height() / 2) / (self.height() / 2)))
+        self._ty, self._tx = -dx * self.TILT_DEG, -dy * self.TILT_DEG    # (Y +: left edge recedes; X +: top)
+        self._light = QPointF(pos)                                       # the light sits under the cursor
+        self._hover = True
+        self._run()
+
+    def enterEvent(self, e) -> None:  # noqa: N802
+        super().enterEvent(e)
+        self._hover = self.tilt
+        self._run()
+
+    def leaveEvent(self, e) -> None:  # noqa: N802
+        super().leaveEvent(e)
+        self._hover = False
+        self._tx = self._ty = 0.0
+        self._run()
+
+    def _run(self) -> None:
+        if not self._tick.isActive():
+            self._clock.start()
+            self._tick.start()
+            self._step(first=True)            # react in this very frame, not one tick later
+        else:
+            self._step()                      # (time-based: stepping between ticks keeps the same speed)
+
+    def _step(self, first: bool = False) -> None:
+        import math
+
+        dt = 1 / 60 if first else min(0.05, max(0.001, self._clock.restart() / 1000))
+        tau = self.FOLLOW if self._hover else self.SETTLE
+        k = 1.0 - math.exp(-dt / tau)
+        self._rx += (self._tx - self._rx) * k
+        self._ry += (self._ty - self._ry) * k
+        self._light_a += ((1.0 if self._hover else 0.0) - self._light_a) * (1.0 - math.exp(-dt / self.LIGHT))
+        if not self._hover and abs(self._rx) < 0.02 and abs(self._ry) < 0.02 and self._light_a < 0.01:
+            self._rx = self._ry = self._light_a = 0.0
+            self._light = None
+            self._tick.stop()
+        elif self._hover and abs(self._tx - self._rx) < 0.01 and abs(self._ty - self._ry) < 0.01 \
+                and self._light_a > 0.995:
+            self._rx, self._ry, self._light_a = self._tx, self._ty, 1.0
+            self._tick.stop()                 # caught up with a still cursor: no frames until it moves
+        self.update()
+
+    def paintEvent(self, e) -> None:  # noqa: N802
+        if not (self._rx or self._ry or self._light_a):
+            super().paintEvent(e)
+            return
+        from PySide6.QtGui import QPainterPath, QRadialGradient, QTransform
+
+        pm = self.pixmap()
+        w, h = self.width(), self.height()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        t = QTransform()
+        t.translate(w / 2, h / 2)
+        t.rotate(self._ry, Qt.Axis.YAxis, 1400)
+        t.rotate(self._rx, Qt.Axis.XAxis, 1400)
+        press = 1.0 - 0.025 * self._light_a              # pushed in a little
+        t.scale(press, press)
+        t.translate(-w / 2, -h / 2)
+        p.setTransform(t)
+        if pm is not None and not pm.isNull():
+            p.drawPixmap(QRectF(0, 0, w, h), pm, QRectF(pm.rect()))
+        if self._light is not None and self._light_a > 0.01:
+            shape = QPainterPath()                            # (filling the shape: cheaper than a clip)
+            shape.addRoundedRect(QRectF(0, 0, w, h), self.radius, self.radius)
+            glow = QRadialGradient(self._light, max(w, h) * 0.55)
+            glow.setColorAt(0.0, QColor(255, 255, 255, int(70 * self._light_a)))
+            glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillPath(shape, glow)
+        p.end()
 
     def set_url(self, url: str | None, kind: str | None = None) -> None:
         self.kind = kind or self.kind
@@ -174,6 +293,17 @@ class _Cover(QLabel):
             target = 750 if self.size_ > 160 else 320
         self.url = sized_image(url, target) if url else None
         self._maybe(self.url)
+
+    def set_size(self, size: int) -> None:
+        """Resize (the song page's cover follows the window)."""
+        if size == self.size_:
+            return
+        self.size_ = size
+        self.setFixedSize(size, size)
+        if self.url:
+            self._maybe(self.url)
+        else:
+            self.setPixmap(images.placeholder(size, self.kind, self.radius))
 
     def _maybe(self, url: str | None) -> None:
         if url != self.url:
@@ -189,11 +319,12 @@ class _ScrollPage(Page):
         super().__init__(win)
         self.body = Backdrop() if backdrop else QWidget()
         self.lay = QVBoxLayout(self.body)
-        self.lay.setContentsMargins(*MARGINS)
+        self.lay.setContentsMargins(MARGINS[0], MARGINS[1], MARGINS[2], END_ROOM)
         self.lay.setSpacing(14)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.scroll = _scroll(self.body)
+        leave_room(self.scroll, theme.PLAYER_H)
         outer.addWidget(self.scroll)
 
 
@@ -291,8 +422,7 @@ class CollectionTracksPage(_ScrollPage):
         self.shuffle.clicked.connect(self._shuffle)
 
     def _shuffle(self) -> None:
-        self.c.set_shuffle(True)
-        self.list.play_row(0)
+        _shuffle_play(self.c, self.list)
 
     def tables(self) -> list[TrackTable]:
         return [self.list]
@@ -328,7 +458,7 @@ class CardsPage(Page):
         self._loader, self._what, self._empty = loader, what, empty
         self._stale = stale or (lambda changes: False)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(*MARGINS)
+        lay.setContentsMargins(MARGINS[0], MARGINS[1], MARGINS[2], 0)   # the grid runs on under the player bar
         lay.setSpacing(14)
         head = QHBoxLayout()
         head.addWidget(label(title, "h1"))
@@ -342,6 +472,7 @@ class CardsPage(Page):
         self.filter = _filter_edit(f"Filter {title.lower()}")
         lay.addWidget(self.filter)
         self.grid = self.cards(card=card, details=details)
+        self.grid.set_bottom_room(END_ROOM)
         lay.addWidget(self.grid, 1)
         self.filter.textChanged.connect(self.grid.set_filter)
 
@@ -425,7 +556,7 @@ class TrackListPage(_ScrollPage):
         self.lay.addStretch(1)
         self.filter.textChanged.connect(self.list.set_filter)
         self.play.clicked.connect(lambda: self.list.play_row(0))
-        self.shuffle.clicked.connect(lambda: (self.c.set_shuffle(True), self.list.play_row(0)))
+        self.shuffle.clicked.connect(lambda: _shuffle_play(self.c, self.list))
         self.c.favoritesChanged.connect(self._collection_state)
         self.c.playlistsChanged.connect(self._collection_state)
         self._describe(ref)
@@ -536,6 +667,14 @@ class AlbumByIdPage(TrackListPage):
 
 # ==================================================================== Artist
 class ArtistPage(_ScrollPage):
+    TOP_ROWS = 5          # popular tracks shown before "View all"
+
+    def _toggle_all(self) -> None:
+        """View all / Show less for the popular tracks (Play and Shuffle always use all of them)."""
+        self._all_top = not self._all_top
+        self.top.fit_height(None if self._all_top else self.TOP_ROWS)
+        self.view_all.setText("Show less" if self._all_top else "View all")
+
     def __init__(self, win: "MainWindow", ref: ArtistRef) -> None:
         super().__init__(win, backdrop=True)
         self.ref = ref
@@ -553,26 +692,34 @@ class ArtistPage(_ScrollPage):
         info.addWidget(label("ARTIST", "kicker"))
         self.name = label(ref.name or "Artist", "h1")
         info.addWidget(self.name)
-        row = QHBoxLayout()
+        row = FlowLayout(spacing=10)            # wraps beside the queue in narrow windows
         self.play, self.shuffle = _play_buttons()
         row.addWidget(self.play)
         row.addWidget(self.shuffle)
-        row.addSpacing(10)
         self.follow = _action("plus", "Follow")
         self.follow.button.clicked.connect(lambda: self.c.toggle_artist_favorite(self.ref))
         self.share = _action("share", "Share")
         self.share.button.clicked.connect(lambda: self.win.copy_link(self.ref))
         row.addWidget(self.follow)
         row.addWidget(self.share)
-        row.addStretch(1)
         info.addLayout(row)
         info.addStretch(1)
         head.addLayout(info, 1)
         self.lay.addLayout(head)
-        self.lay.addWidget(label("Popular tracks", "h2"))
+        top_head = QHBoxLayout()
+        top_head.addWidget(label("Popular tracks", "h2"))
+        top_head.addStretch(1)
+        self.view_all = QPushButton("View all")              # only when there are more than TOP_ROWS
+        self.view_all.setObjectName("textLink")
+        self.view_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_all.clicked.connect(self._toggle_all)
+        self.view_all.hide()
+        top_head.addWidget(self.view_all)
+        self.lay.addLayout(top_head)
         self.top = self.table(show_added=False)
-        self.top.fit_height()
+        self.top.fit_height(self.TOP_ROWS)
         self.lay.addWidget(self.top)
+        self._all_top = False
         self.albums = self.shelf("Albums")
         self.singles = self.shelf("EP & Singles")
         self.comps = self.shelf("Compilations")
@@ -587,7 +734,7 @@ class ArtistPage(_ScrollPage):
         self.lay.addWidget(self.bio)
         self.lay.addStretch(1)
         self.play.clicked.connect(lambda: self.top.play_row(0))
-        self.shuffle.clicked.connect(lambda: (self.c.set_shuffle(True), self.top.play_row(0)))
+        self.shuffle.clicked.connect(lambda: _shuffle_play(self.c, self.top))
         self.c.favoritesChanged.connect(self._follow_state)
         self._follow_state()
 
@@ -615,6 +762,7 @@ class ArtistPage(_ScrollPage):
         self.cover.set_url(data.artist.picture, "artist")
         self.body.set_image(data.artist.picture)
         self.top.set_tracks(data.top_tracks)
+        self.view_all.setVisible(len(data.top_tracks) > self.TOP_ROWS)
         for shelf, items in ((self.albums, data.albums), (self.singles, data.singles),
                              (self.comps, data.compilations), (self.similar, data.similar)):
             shelf.view.set_items(items)
@@ -685,19 +833,29 @@ class NowPlayingPage(Page):
         self._lyrics_for = self._similar_for = None
         self._lyrics: Lyrics | None = None
         self._line = -1
-        self.backdrop = Backdrop(self)
+        self.backdrop = Backdrop(self, full=True)      # the whole page in the artwork's colours
         lay = QHBoxLayout(self)
         lay.setContentsMargins(40, 24, 32, 24)
         lay.setSpacing(40)
+        self._lay = lay
+        self._lyric_px = 26
         left = QVBoxLayout()
         left.addStretch(1)
+        # cover + title + artist as one block: the text lines up with the cover's left edge
+        self.card = QWidget()
+        card = QVBoxLayout(self.card)
+        card.setContentsMargins(0, 0, 0, 0)
+        card.setSpacing(4)
         self.cover = _Cover(440, 10, "album")
-        left.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignHCenter)
-        self.t_title = label("Nothing playing", "h2", wrap=True)
-        self.t_artist = label("", "muted")
-        left.addSpacing(12)
-        left.addWidget(self.t_title)
-        left.addWidget(self.t_artist)
+        card.addWidget(self.cover)
+        self.t_title = label("Nothing playing", "h2", wrap=True)   # click: the album
+        self.t_title.mousePressEvent = self._title_clicked
+        self.t_artist = LinkLine(16, theme.MUTED)                    # click a name: that artist
+        self.t_artist.clicked.connect(lambda aid: self.win.open_artist_id(aid))
+        card.addSpacing(18)
+        card.addWidget(self.t_title)
+        card.addWidget(self.t_artist)
+        left.addWidget(self.card, 0, Qt.AlignmentFlag.AlignHCenter)
         left.addStretch(1)
         lay.addLayout(left, 5)
         right = QVBoxLayout()
@@ -730,11 +888,61 @@ class NowPlayingPage(Page):
         right.addWidget(self.stack, 1)
         lay.addLayout(right, 6)
         self.tabs.currentChanged.connect(self._tab)
+        # minimize (top right): back to the page you were on; Esc does the same
+        self.minimize = tool_button("chevron_down", "Minimize (Esc)", 24)
+        self.minimize.setParent(self)
+        self.minimize.setObjectName("minimizeButton")
+        self.minimize.setFixedSize(40, 40)
+        self.minimize.setStyleSheet("QToolButton#minimizeButton { background: rgba(255,255,255,0.08); border: none;"
+                                    " border-radius: 20px; } QToolButton#minimizeButton:hover {"
+                                    " background: rgba(255,255,255,0.18); }")
+        self.minimize.clicked.connect(lambda: self.win.close_now_playing())
+        # full screen (F11), like TIDAL's expand button next to the chevron
+        self.expand = tool_button("expand", "Full screen (F11)", 20)
+        self.expand.setParent(self)
+        self.expand.setObjectName("minimizeButton")
+        self.expand.setFixedSize(40, 40)
+        self.expand.setStyleSheet(self.minimize.styleSheet())
+        self.expand.clicked.connect(lambda: self.win.toggle_full_screen())
 
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
-        self.backdrop.setGeometry(0, 0, self.width(), self.height())
-        self.backdrop.lower()
+        # the cover takes what the window allows: big on large screens, smaller on a laptop or half screen
+        side = int(max(180, min(760, self.width() * 0.36, self.height() - 230)))
+        self.cover.set_size(side)
+        self.card.setFixedWidth(side)
+        self.t_artist.setMaximumWidth(side)
+        # lyrics: bigger on big screens, smaller (and wrapping less) in narrow windows
+        px = int(max(18, min(34, self.lyrics.width() / 22))) if self.lyrics.width() > 50 else 26
+        if px != self._lyric_px:
+            self._lyric_px = px
+            if self._lyrics is not None:
+                for i in range(self.lyrics.count()):
+                    f = self.lyrics.item(i).font()
+                    f.setPixelSize(px)
+                    self.lyrics.item(i).setFont(f)
+        short = self.lyrics.width() < 380                     # tight column: shorter tab names
+        for i, (full, brief) in enumerate((("Lyrics", "Lyrics"), ("Similar tracks", "Similar"),
+                                           ("Signal path", "Signal"))):
+            want = brief if short else full
+            if self.tabs.tabText(i) != want:
+                self.tabs.setTabText(i, want)
+        # too narrow for the tabs and the expand / minimize buttons on one row: tabs go below them
+        crowded = self.tabs.mapTo(self, self.tabs.rect().topRight()).x() > self.width() - 120
+        top = 64 if crowded else 24
+        if self._lay.contentsMargins().top() != top:
+            self._lay.setContentsMargins(40, top, 32, 24)
+        if self.backdrop.parent() is self:          # (the window may host it to colour the whole window)
+            self.backdrop.setGeometry(0, 0, self.width(), self.height())
+            self.backdrop.lower()
+        self.minimize.move(self.width() - self.minimize.width() - 20, 16)
+        self.minimize.raise_()
+        self.expand.move(self.minimize.x() - self.expand.width() - 8, 16)
+        self.expand.raise_()
+
+    def set_full_screen(self, on: bool) -> None:
+        self.expand.setIcon(icons.icon("collapse" if on else "expand", "#ffffff", 20))
+        self.expand.setToolTip("Exit full screen (F11)" if on else "Full screen (F11)")
 
     def tables(self) -> list[TrackTable]:
         return [self.similar]
@@ -744,12 +952,20 @@ class NowPlayingPage(Page):
             return
         self.track = t
         self.t_title.setText(t.title if t else "Nothing playing")
-        self.t_artist.setText(t.artist if t else "")
+        has_album = bool(t and t.album_id and t.provider == "tidal")
+        self.t_title.setCursor(Qt.CursorShape.PointingHandCursor if has_album else Qt.CursorShape.ArrowCursor)
+        self.t_title.setToolTip(f"Go to album: {t.album}" if has_album and t.album else "")
+        self.t_artist.set_links(t.artist_links() if t else [])
         self.cover.set_url(t.cover if t else None, "album")
         self.backdrop.set_image(t.cover if t else None)
         self.context = f"Similar to {t.title}" if t else "Similar tracks"
         if self.isVisible():
             self._tab(self.tabs.currentIndex())
+
+    def _title_clicked(self, e) -> None:
+        t = self.track
+        if t and t.album_id and t.provider == "tidal" and e.button() == Qt.MouseButton.LeftButton:
+            self.win.open_album_id(t.album_id)
 
     def on_show(self) -> None:
         self._tab(self.tabs.currentIndex())
@@ -785,7 +1001,7 @@ class NowPlayingPage(Page):
         self._lyrics, self._line = ly, -1
         self.lyrics.clear()
         big = QFont(self.font())
-        big.setPixelSize(26 if ly else 16)
+        big.setPixelSize(self._lyric_px if ly else 16)
         big.setWeight(QFont.Weight.Bold if ly else QFont.Weight.Normal)
         lines = [text for _t, text in ly.lines] if ly and ly.lines else (ly.text.splitlines() if ly and ly.text else [note])
         for text in lines:
@@ -842,7 +1058,7 @@ class _SettingsPage(Page):
         super().__init__(win)
         body = QWidget()
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(*MARGINS)
+        lay.setContentsMargins(MARGINS[0], MARGINS[1], MARGINS[2], END_ROOM)
         lay.setSpacing(12)
         lay.addWidget(label(title, "h1"))
         if subtitle:
@@ -851,7 +1067,10 @@ class _SettingsPage(Page):
         lay.addStretch(1)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(_scroll(body))
+        sa = _scroll(body)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)   # narrow window: scroll, never clip
+        leave_room(sa, theme.PLAYER_H)
+        outer.addWidget(sa)
         self._loaded = True
 
 

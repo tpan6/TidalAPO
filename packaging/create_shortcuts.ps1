@@ -9,7 +9,8 @@
       powershell -ExecutionPolicy Bypass -File packaging\create_shortcuts.ps1 -Exe D:\Apps\TidalAPO\TidalAPO.exe
       powershell -ExecutionPolicy Bypass -File packaging\create_shortcuts.ps1 -Remove
 
-  Only the two .lnk files are written (or removed); nothing else on the system is changed.
+  Only the two .lnk files are written (or removed); nothing else on the system is changed. Each gets
+  TidalAPO's AppUserModelID so it shares one taskbar button with the running app.
 #>
 param([string]$Exe = "", [switch]$NoDesktop, [switch]$Remove)
 $ErrorActionPreference = "Stop"
@@ -53,4 +54,12 @@ foreach ($p in $places) {
     $s.Description = "TidalAPO - WASAPI exclusive music player with Equalizer APO presets"
     $s.Save()
     Write-Host "created $lnk"
+    # Same AppUserModelID as the running window (TidalAPO.Player): a pinned shortcut and the open app then
+    # share ONE taskbar button instead of two.
+    if ($Exe) {
+        Start-Process -FilePath $target -ArgumentList @("--stamp-shortcut", "`"$lnk`"") -Wait -WindowStyle Hidden
+    } else {
+        Push-Location $repo
+        try { & (Join-Path $repo ".venv\Scripts\python.exe") -m tidalapo --stamp-shortcut $lnk } finally { Pop-Location }
+    }
 }

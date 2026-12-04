@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import OrderedDict
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -26,11 +27,12 @@ from tidalapo.providers.base import (
     MixRef,
     PlaylistRef,
     ProviderError,
+    SearchResults,
     StreamingProvider,
     TrackRef,
 )
 from tidalapo.providers.local import resolve_local, tracks_from_paths
-from tidalapo.settings import AppSettings
+from tidalapo.settings import RECENT_SEARCHES, AppSettings
 
 from .workers import Dispatcher, Worker
 
@@ -52,6 +54,7 @@ class Controller(QObject):
     authChanged = Signal(str, str)        # AuthState value, account summary
     loginChallenge = Signal(object)       # LoginChallenge
     searchFinished = Signal(object)       # SearchResults
+    suggestionsReady = Signal(str, object)  # query, SearchResults (search-as-you-type)
     playlistsLoaded = Signal(object)      # list[PlaylistRef]
     eqChanged = Signal(object, bool)      # EqPreset | None, enabled
     presetsChanged = Signal(object)       # list[str]
@@ -59,12 +62,14 @@ class Controller(QObject):
     busy = Signal(bool, str)
     favoritesChanged = Signal()
     deviceEqChanged = Signal()            # the current device's EQ settings (mode, bands, filters) changed
+    outputModeChanged = Signal(str)       # "phone" | "line" for the current device
     libraryChanged = Signal(object)       # (list[FolderRef], list[PlaylistRef])
     modesChanged = Signal(bool, str)      # shuffle, repeat mode ("off" | "all" | "one")
     collectionChanged = Signal(object)    # set[str]: "library", "tracks", "albums", "artists", "playlist:<id>"
     playlistsChanged = Signal()           # playlist_groups (for "Add to playlist") reloaded
 
     SYNC_INTERVAL_MS = 120_000
+    SESSION_SAVE_MS = 30_000          # while playing, remember the spot this often (survives a crash)
 
     def __init__(self, ao: str, settings: AppSettings, engine_factory: Callable[[Any], PlaybackEngine],
                  tidal: StreamingProvider, presets: PresetStore | None = None) -> None:
@@ -78,6 +83,11 @@ class Controller(QObject):
         self._dispatch = Dispatcher()
         self._worker = Worker(self._dispatch)
         self._load_gen = 0
+        self._pending_autoplay: bool | None = None   # a track being opened: will it start by itself?
+        #: Where the remembered track (from the last run) continues when you press play; None once it has.
+        self.resume_at: float | None = None
+        self._resume_track: TrackRef | None = None
+        self._suggest_cache: OrderedDict[str, SearchResults] = OrderedDict()
         self._preview_warned: set[str] = set()
         self._lossy_warned: set[str] = set()
         self.last_status: EngineStatus | None = None
@@ -107,6 +117,11 @@ class Controller(QObject):
                                                            preset=settings.eq_preset).to_dict()
         self._sync_library_preset()
         self._apply_eq()
+        self._session_timer = QTimer(self)
+        self._session_timer.setInterval(self.SESSION_SAVE_MS)
+        self._session_timer.timeout.connect(self._autosave_session)
+        self._session_timer.start()
+        self.restore_last_session()
 
     # ----------------------------------------------- engine listener (any thread)
     def on_status(self, status: EngineStatus) -> None:
@@ -156,13 +171,14 @@ class Controller(QObject):
             return resolve_local(track)
         return self.tidal.resolve(track)
 
-    def play_index(self, index: int, start: float = 0.0) -> None:
+    def play_index(self, index: int, start: float = 0.0, autoplay: bool = True) -> None:
         track = self.queue.set_index(index)
         if track is None:
             return
         self.currentChanged.emit(index)
         self._load_gen += 1
         gen = self._load_gen
+        self._pending_autoplay = autoplay
         self.busy.emit(True, f"Opening {track.display} ...")
 
         def done(item: PlaybackItem) -> None:
@@ -171,27 +187,40 @@ class Controller(QObject):
                 if item.cleanup:
                     item.cleanup()
                 return
-            self.engine.load(item, start=start, autoplay=True)
+            self._pending_autoplay = None
+            self.resume_at = None          # a track is open now: the remembered spot has been used (or replaced)
+            self.engine.load(item, start=start, autoplay=autoplay)
 
         def failed(exc: BaseException) -> None:
             self.busy.emit(False, "")
             if gen == self._load_gen:
+                self._pending_autoplay = None
                 self.message.emit("error", f"Cannot play '{track.display}': {user_message(exc)}")
 
         self._worker.run(lambda: self._resolve(track), done, failed)
 
-    def reload_current(self) -> None:
+    def is_playing(self) -> bool:
+        """Playing, or about to start by itself. Paused or stopped -> False."""
+        if self._pending_autoplay is not None:
+            return self._pending_autoplay
+        return self.engine.is_playing()
+
+    def reload_current(self, autoplay: bool | None = None) -> None:
+        """Reopen the current track where it is (new device/output settings). It only keeps
+        playing if it was playing; a paused track stays paused."""
         st = self.last_status
         if self.queue.current() is not None:
-            self.play_index(self.queue.index, start=(st.position or 0.0) if st else 0.0)
+            if autoplay is None:
+                autoplay = self.is_playing()
+            self.play_index(self.queue.index, start=(st.position or 0.0) if st else 0.0, autoplay=autoplay)
 
     def toggle_play(self) -> None:
         st = self.last_status or self.engine.status()
         if st.needs_reload:
-            self.reload_current()
+            self.reload_current(autoplay=True)     # the play button: play
         elif not st.loaded:
             if self.queue.current() is not None:
-                self.play_index(self.queue.index)
+                self.play_index(self.queue.index, start=self._resume_for_current() or 0.0)  # last run's spot
             elif self.queue.items:
                 self.play_index(0)
         elif st.paused:
@@ -221,7 +250,61 @@ class Controller(QObject):
         self.engine.stop()
 
     def seek(self, seconds: float) -> None:
+        st = self.last_status
+        if self._resume_for_current() is not None and not (st and st.loaded):
+            self.resume_at = max(0.0, seconds)        # not opened yet: play will start from here
+            return
         self.engine.seek(seconds)
+
+    # -------------------------------------------------------- last session
+    def _resume_for_current(self) -> float | None:
+        cur = self.queue.current()
+        return self.resume_at if self.resume_at is not None and cur is not None and cur == self._resume_track else None
+
+    def resume_point(self) -> tuple[float, float | None] | None:
+        """(position, duration) of the remembered track while it waits for play, else None."""
+        st = self.last_status
+        pos = self._resume_for_current()
+        if pos is None or (st and st.loaded):
+            return None
+        return pos, self.queue.current().duration
+
+    def session_snapshot(self) -> dict[str, Any]:
+        st = self.engine.status()              # live: last_status can lag a moment behind a seek or pause
+        if self.queue.current() is None:
+            return {}
+        if st and st.loaded and st.position is not None:
+            position = float(st.position)
+        else:
+            position = self._resume_for_current() or 0.0
+        return {"queue": self.queue.snapshot(), "position": round(position, 1), "playing": self.is_playing()}
+
+    def save_session(self) -> None:
+        self.settings.last_session = self.session_snapshot()
+
+    def _autosave_session(self) -> None:
+        if not self.is_playing():
+            return
+        self.save_session()
+        try:
+            self.settings.save()
+        except Exception as exc:
+            log.debug("could not save the session: %s", exc)
+
+    def restore_last_session(self) -> bool:
+        """Bring back the queue and track from the last run - shown, not playing; play continues where it was."""
+        data = self.settings.last_session or {}
+        if not self.queue.restore(data.get("queue")):
+            return False
+        cur = self.queue.current()
+        pos = data.get("position")
+        pos = float(pos) if isinstance(pos, (int, float)) and pos > 0 else 0.0
+        if cur is not None and cur.duration and pos > cur.duration - 5:
+            pos = 0.0                                  # closed at the very end: start the track over
+        self.resume_at, self._resume_track = pos, cur
+        self.queueChanged.emit()
+        self.currentChanged.emit(self.queue.index)
+        return True
 
     def set_volume(self, volume: float) -> None:
         self.settings.volume = float(volume)
@@ -247,6 +330,8 @@ class Controller(QObject):
     def remove_index(self, index: int) -> None:
         playing = index == self.queue.index
         self.queue.remove(index)
+        if playing:
+            self.resume_at = None
         self.queueChanged.emit()
         if playing:
             self.stop()
@@ -257,6 +342,7 @@ class Controller(QObject):
 
     def clear_queue(self) -> None:
         self.stop()
+        self.resume_at = None
         self.queue.clear()
         self.queueChanged.emit()
 
@@ -299,9 +385,13 @@ class Controller(QObject):
     def play_ref(self, ref, shuffle: bool = False) -> None:
         def done(result: tuple[list[TrackRef], str]) -> None:
             tracks, context = result
-            if shuffle:
+            start = 0
+            if shuffle and tracks:
+                import random
+
                 self.set_shuffle(True)
-            self.play_tracks(tracks, 0, context)
+                start = random.randrange(len(tracks))     # a random first song, then the rest shuffled
+            self.play_tracks(tracks, start, context)
         self.fetch(lambda: self.tracks_for(ref), done, "the tracks")
 
     def queue_ref(self, ref) -> None:
@@ -548,6 +638,34 @@ class Controller(QObject):
         st = self.eq_state()
         return st.build(f"{MODE_LABELS[st.mode]} EQ", self.preset if st.mode == "preset" else None)
 
+    # ------------------------------------------------ phone out / line out
+    def output_mode(self, device: str | None = None) -> str:
+        """"line" or "phone" (the default) for *device* (the current one by default)."""
+        return "line" if self.settings.output_mode.get(device or self.settings.device) == "line" else "phone"
+
+    def is_line_out(self) -> bool:
+        return self.output_mode() == "line"
+
+    def set_output_mode(self, mode: str) -> None:
+        """Line out bypasses this device's EQ (and its preamp) - bit-perfect; phone out plays with it.
+        The EQ itself is kept either way."""
+        mode = "line" if mode == "line" else "phone"
+        if mode == self.output_mode():
+            return
+        if mode == "line":
+            self.settings.output_mode[self.settings.device] = "line"
+        else:
+            self.settings.output_mode.pop(self.settings.device, None)
+        self._apply_eq()
+        self.deviceEqChanged.emit()
+        self.outputModeChanged.emit(mode)
+
+    def eq_active(self) -> bool:
+        """Is an EQ actually being applied right now (on, not flat, not in line out)?"""
+        st = self.eq_state()
+        preset = self.effective_preset()
+        return st.enabled and not self.is_line_out() and preset is not None and not preset.is_flat
+
     def eq_label(self) -> str:
         st = self.eq_state()
         if not st.enabled:
@@ -560,7 +678,7 @@ class Controller(QObject):
         self._eq_timer.stop()
         st = self.eq_state()
         preset = self.effective_preset()
-        enabled = st.enabled and preset is not None and not preset.is_flat
+        enabled = st.enabled and not self.is_line_out() and preset is not None and not preset.is_flat
         self.engine.set_eq(preset, enabled)
         self.eqChanged.emit(preset, enabled)
 
@@ -715,6 +833,7 @@ class Controller(QObject):
                    allow_resampling: bool | None = None) -> None:
         s = self.settings
         device_changed = device is not None and device != s.device
+        playing = self.is_playing()      # reopening keeps this: paused stays paused, playing keeps playing
         if device is not None:
             s.device = device
         if exclusive is not None:
@@ -722,13 +841,14 @@ class Controller(QObject):
         if allow_resampling is not None:
             s.allow_resampling = bool(allow_resampling)
         self.engine.apply_output_settings(self.output_settings())
-        if device_changed:               # each DAC has its own EQ (or none)
+        if device_changed:               # each DAC has its own EQ (or none) and its own phone/line out mode
             self._sync_library_preset()
             self._apply_eq()
             self.deviceEqChanged.emit()
+            self.outputModeChanged.emit(self.output_mode())
         st = self.last_status
         if st and (st.loaded or st.needs_reload) and self.queue.current() is not None:
-            self.reload_current()
+            self.reload_current(autoplay=playing)
 
     def probe_devices(self) -> None:
         def run():
@@ -741,12 +861,26 @@ class Controller(QObject):
     def _emit_auth(self) -> None:
         self.authChanged.emit(self.tidal.auth_state().value, self.tidal.account_summary())
 
+    def resume_playback_when_ready(self) -> None:
+        """After a zoom restart: play the remembered track on from where it was, once it can be opened
+        (a TIDAL track needs the login, which is restored in the background)."""
+        cur = self.queue.current()
+        if cur is None:
+            return
+        if cur.provider == "tidal" and not self.is_logged_in:
+            self._resume_on_login = True
+        else:
+            self.toggle_play()
+
     def restore_tidal(self) -> None:
         def done(ok: bool) -> None:
             self._emit_auth()
             if ok:
                 self.message.emit("info", "TIDAL session restored.")
                 self.load_library()
+                if getattr(self, "_resume_on_login", False):
+                    self._resume_on_login = False
+                    self.toggle_play()
         self._worker.run(self.tidal.restore_session, done,
                          lambda e: (self._emit_auth(), self.message.emit("warning", f"TIDAL: {user_message(e)}")))
 
@@ -795,9 +929,37 @@ class Controller(QObject):
     def search(self, query: str) -> None:
         if not query.strip():
             return
+        self.remember_search(query)
         self.busy.emit(True, f"Searching '{query}' ...")
         self._worker.run(lambda: self.tidal.search(query), lambda r: (self.busy.emit(False, ""), self.searchFinished.emit(r)),
                          lambda e: (self.busy.emit(False, ""), self.message.emit("error", f"Search failed: {user_message(e)}")))
+
+    def remember_search(self, query: str) -> None:
+        q = query.strip()
+        recent = [r for r in self.settings.recent_searches if r.casefold() != q.casefold()]
+        self.settings.recent_searches = [q] + recent[:RECENT_SEARCHES - 1]
+
+    def forget_search(self, query: str) -> None:
+        self.settings.recent_searches = [r for r in self.settings.recent_searches if r != query]
+
+    def suggest(self, query: str) -> None:
+        """Search-as-you-type: results arrive via suggestionsReady (cached, so backspacing is instant)."""
+        q = query.strip()
+        if len(q) < 2 or not self.is_logged_in:
+            return
+        key = q.casefold()
+        if key in self._suggest_cache:
+            self._suggest_cache.move_to_end(key)
+            self.suggestionsReady.emit(q, self._suggest_cache[key])
+            return
+
+        def done(r: SearchResults) -> None:
+            self._suggest_cache[key] = r
+            while len(self._suggest_cache) > 60:
+                self._suggest_cache.popitem(last=False)
+            self.suggestionsReady.emit(q, r)
+
+        self._worker.run(lambda: self.tidal.suggest(q), done, lambda e: log.debug("suggestions failed: %s", e))
 
     def open_album(self, album_id: str, play_now: bool = False) -> None:
         self._worker.run(lambda: self.tidal.album_tracks(album_id), lambda t: self.add_tracks(t, play_now),
@@ -819,6 +981,8 @@ class Controller(QObject):
     # --------------------------------------------------------------- shutdown
     def shutdown(self) -> None:
         self._sync_timer.stop()
+        self._session_timer.stop()
+        self.save_session()                    # what was playing, the queue and the spot -> next launch
         try:
             self.settings.save()
         except Exception as exc:

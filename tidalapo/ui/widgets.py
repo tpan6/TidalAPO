@@ -15,26 +15,34 @@ from PySide6.QtCore import (
     QPoint,
     QPropertyAnimation,
     QRect,
+    QRectF,
     QSize,
     QSortFilterProxyModel,
     Qt,
     Signal,
+    QVariantAnimation,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
+    QGraphicsBlurEffect,
+    QGraphicsScene,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
     QListView,
     QMenu,
     QScrollBar,
+    QSlider,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionSlider,
     QStyleOptionViewItem,
     QTableView,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -124,6 +132,217 @@ def scaled_font(font: QFont, factor: float, weight: QFont.Weight | None = None) 
 
 def images_sized(url: str, size: int) -> str:
     return sized_image(url, size) or url
+
+
+def link_spans(fm: QFontMetrics, links: list[tuple[str | None, str]], rect: QRect) -> list[tuple[QRect, str | None, str]]:
+    """Lay out "Name, Name, Name" left to right inside *rect*; each name is its own clickable span.
+    The last name that does not fit is elided; names after it are dropped."""
+    spans: list[tuple[QRect, str | None, str]] = []
+    x, right = rect.x(), rect.right()
+    sep = fm.horizontalAdvance(", ")
+    for i, (link_id, name) in enumerate(links):
+        if x >= right:
+            break
+        w = fm.horizontalAdvance(name)
+        if x + w > right:
+            name = fm.elidedText(name, Qt.TextElideMode.ElideRight, right - x)
+            w = fm.horizontalAdvance(name)
+            spans.append((QRect(x, rect.y(), w, rect.height()), link_id, name))
+            break
+        spans.append((QRect(x, rect.y(), w, rect.height()), link_id, name))
+        x += w + (sep if i < len(links) - 1 else 0)
+    return spans
+
+
+def paint_links(p: QPainter, font: QFont, links: list[tuple[str | None, str]], rect: QRect, color: QColor,
+                hovered: int = -1) -> None:
+    """Draw link_spans() text; the hovered name (index) is underlined, like a web link."""
+    fm = QFontMetrics(font)
+    spans = link_spans(fm, links, rect)
+    p.setPen(color)
+    for i, (r, link_id, name) in enumerate(spans):
+        f = QFont(font)
+        f.setUnderline(i == hovered and link_id is not None)
+        p.setFont(f)
+        p.drawText(r, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), name)
+        if i < len(spans) - 1:
+            p.setFont(font)
+            p.drawText(QRect(r.right() + 1, r.y(), fm.horizontalAdvance(", ") + 2, r.height()),
+                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), ",")
+    p.setFont(font)
+
+
+def link_at(fm: QFontMetrics, links: list[tuple[str | None, str]], rect: QRect, pos: QPoint) -> int:
+    """Index of the name under *pos* (only names with an id are links), or -1."""
+    for i, (r, link_id, _name) in enumerate(link_spans(fm, links, rect)):
+        if link_id is None:
+            continue
+        band = fm.height() // 2 + 4        # only the text line itself, not the whole tall row
+        hit = QRect(r.x() - 2, r.center().y() - band, r.width() + 4, 2 * band)
+        if hit.contains(pos):
+            return i
+    return -1
+
+
+class LinkLine(QWidget):
+    """One line of "Name, Name" links (artists, or an album title): underlined under the pointer,
+    clicking a name emits its id. Used in the player bar and on the Now Playing page."""
+
+    clicked = Signal(str)
+
+    def __init__(self, px: int = 13, color: str = theme.MUTED, weight: QFont.Weight = QFont.Weight.Normal,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        f = QFont(self.font())
+        f.setPixelSize(px)
+        f.setWeight(weight)
+        self.setFont(f)
+        self._color = QColor(color)
+        self._links: list[tuple[str | None, str]] = []
+        self._hover = -1
+        self.setMouseTracking(True)
+        self.setFixedHeight(QFontMetrics(f).height() + 4)
+
+    def set_links(self, links: list[tuple[str | None, str]]) -> None:
+        self._links = list(links)
+        self._hover = -1
+        names = ", ".join(n for _i, n in self._links)
+        self.setToolTip(names if len(names) > 28 else "")
+        self.updateGeometry()
+        self.update()
+
+    def text(self) -> str:
+        return ", ".join(n for _i, n in self._links)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - as wide as the text (elided when the layout gives less)
+        return QSize(QFontMetrics(self.font()).horizontalAdvance(self.text()) + 4, self.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self.height())
+
+    def paintEvent(self, e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        paint_links(p, self.font(), self._links, self.rect(), self._color, self._hover)
+        p.end()
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        i = link_at(QFontMetrics(self.font()), self._links, self.rect(), e.position().toPoint())
+        if i != self._hover:
+            self._hover = i
+            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0 else Qt.CursorShape.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, e) -> None:  # noqa: N802
+        self._hover = -1
+        self.update()
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        i = link_at(QFontMetrics(self.font()), self._links, self.rect(), e.position().toPoint())
+        if i >= 0 and e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self._links[i][0])
+
+
+class JumpSlider(QSlider):
+    """A slider that jumps to where you click (instead of stepping a page) and keeps dragging
+    from there. ``hover_text(value)`` -> a tooltip for the point under the pointer (e.g. a time)."""
+
+    def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal, parent: QWidget | None = None) -> None:
+        super().__init__(orientation, parent)
+        self.hover_text: Callable[[int], str] | None = None
+        self.setMouseTracking(True)
+
+    def value_at(self, pos: QPoint) -> int:
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        style = self.style()
+        groove = style.subControlRect(QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderGroove, self)
+        handle = style.subControlRect(QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, self)
+        if self.orientation() == Qt.Orientation.Horizontal:
+            span, offset = groove.width() - handle.width(), pos.x() - groove.x() - handle.width() // 2
+        else:
+            span, offset = groove.height() - handle.height(), pos.y() - groove.y() - handle.height() // 2
+        return QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), max(0, min(span, offset)),
+                                              max(1, span), opt.upsideDown)
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            handle = self.style().subControlRect(QStyle.ComplexControl.CC_Slider, opt,
+                                                 QStyle.SubControl.SC_SliderHandle, self)
+            if not handle.contains(e.position().toPoint()):
+                self.setValue(self.value_at(e.position().toPoint()))   # the handle is now under the pointer...
+        super().mousePressEvent(e)                                         # ...so this starts a normal drag
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        super().mouseMoveEvent(e)
+        if self.hover_text is not None:
+            text = self.hover_text(self.value() if self.isSliderDown() else self.value_at(e.position().toPoint()))
+            if text:
+                QToolTip.showText(e.globalPosition().toPoint() + QPoint(0, -36), text, self)
+
+
+class FlowLayout(QLayout):
+    """Lays widgets out left to right and wraps onto the next line when the row is full
+    (rows of buttons that must fit narrow windows)."""
+
+    def __init__(self, parent: QWidget | None = None, spacing: int = 8) -> None:
+        super().__init__(parent)
+        self._items: list = []
+        self._gap = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, i: int):  # noqa: N802
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i: int):  # noqa: N802
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._place(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._place(rect, apply=True)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        w = sum(i.sizeHint().width() for i in self._items if not i.isEmpty()) + self._gap * max(0, self.count() - 1)
+        h = max((i.sizeHint().height() for i in self._items if not i.isEmpty()), default=0)
+        return QSize(w, h)
+
+    def minimumSize(self) -> QSize:  # noqa: N802 - the widest single item
+        size = QSize()
+        for i in self._items:
+            if not i.isEmpty():
+                size = size.expandedTo(i.minimumSize())
+        return size
+
+    def _place(self, rect: QRect, apply: bool) -> int:
+        x, y, line = rect.x(), rect.y(), 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint()
+            if x > rect.x() and x + hint.width() > rect.right() + 1:      # full: next line
+                x, y, line = rect.x(), y + line + self._gap, 0
+            if apply:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + self._gap
+            line = max(line, hint.height())
+        return y + line - rect.y()
 
 
 # ----------------------------------------------------------------- motion
@@ -386,13 +605,15 @@ class TrackDelegate(QStyledItemDelegate):
             icon = "play" if hovered else "volume"
             pm = icons.pixmap(icon, theme.TEXT if hovered else theme.ACCENT, 16)
             p.drawPixmap(r.x() + 10, r.center().y() - 8, pm)
+        elif col in (COL_ARTIST, COL_ALBUM):
+            # Each artist name (and the album) is a link: underlined under the pointer, click to open.
+            hl = self.view.hover_link
+            hovered_idx = hl[2] if hl and hl[0] == index.row() and hl[1] == col else -1
+            color = QColor(theme.TEXT if col == COL_ARTIST else "#d9d9d9") if t.available else muted
+            paint_links(p, font, self.view.links_for(t, col), self.view.link_rect(r), color, hovered_idx)
         else:
             text = index.data(Qt.ItemDataRole.DisplayRole) or ""
             p.setPen(muted)
-            if col == COL_ARTIST and t.available:
-                p.setPen(QColor(theme.TEXT))
-            elif col == COL_ALBUM and t.available:
-                p.setPen(QColor("#d9d9d9"))
             p.setFont(font)
             p.drawText(r.adjusted(10, 0, -6, 0), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                        _elide(fm, text, r.width() - 16))
@@ -429,6 +650,7 @@ class TrackTable(QTableView):
         self.removable = removable
         self._playlists = playlists or (lambda: [])
         self.hover_row = -1
+        self.hover_link: tuple[int, int, int] | None = None   # (row, column, name index) under the pointer
         self._fit_rows: int | None | bool = False   # False: scrolls itself; None/int: sized to its rows
         self._sort_col, self._sort_order = -1, Qt.SortOrder.AscendingOrder
         self.setItemDelegate(TrackDelegate(self))
@@ -452,6 +674,7 @@ class TrackTable(QTableView):
         hh.sectionClicked.connect(self._header_clicked)
         self.setColumnHidden(COL_ADDED, not show_added)
         self.setColumnHidden(COL_ALBUM, not show_album)
+        self._wanted = {COL_ADDED: show_added, COL_ALBUM: show_album}   # narrow tables drop these (see _fit)
         self.doubleClicked.connect(self._double_clicked)
         self.clicked.connect(self._clicked)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -504,13 +727,17 @@ class TrackTable(QTableView):
         hh.setSortIndicator(col, self._sort_order)
 
     # -------------------------------------------------------------- layout
+    NARROW_ADDED, NARROW_ALBUM = 820, 640   # below these widths (px) the column steps aside, like TIDAL
+
     def _fit(self) -> None:
         w = self.viewport().width()
+        self.setColumnHidden(COL_ADDED, not self._wanted[COL_ADDED] or w < self.NARROW_ADDED)
+        self.setColumnHidden(COL_ALBUM, not self._wanted[COL_ALBUM] or w < self.NARROW_ALBUM)
         fixed = {COL_NUM: 52, COL_ADDED: 120, COL_TIME: 64, COL_MORE: 36, COL_ADD: 36, COL_FAV: 44}
         for c, width in fixed.items():
             self.setColumnWidth(c, width)
         used = sum(width for c, width in fixed.items() if not self.isColumnHidden(c))
-        rest = max(300, w - used)
+        rest = max(220, w - used)
         shares = {COL_TITLE: 0.42, COL_ARTIST: 0.29, COL_ALBUM: 0.29}
         if self.isColumnHidden(COL_ALBUM):
             shares = {COL_TITLE: 0.6, COL_ARTIST: 0.4}
@@ -544,19 +771,50 @@ class TrackTable(QTableView):
             return
         super().wheelEvent(e)
 
+    # ---------------------------------------------------------------- links
+    @staticmethod
+    def links_for(t: TrackRef, col: int) -> list[tuple[str | None, str]]:
+        if col == COL_ARTIST:
+            return t.artist_links()
+        return [(t.album_id, t.album)] if t.album else []
+
+    @staticmethod
+    def link_rect(cell: QRect) -> QRect:
+        return cell.adjusted(10, 0, -6, 0)
+
+    def _link_under(self, pos: QPoint) -> tuple[int, int, int, str] | None:
+        """(row, column, name index, id) of the artist/album link under *pos*."""
+        index = self.indexAt(pos)
+        if not index.isValid() or index.column() not in (COL_ARTIST, COL_ALBUM):
+            return None
+        t: TrackRef = index.data(TRACK_ROLE)
+        links = self.links_for(t, index.column())
+        i = link_at(QFontMetrics(self.font()), links, self.link_rect(self.visualRect(index)), pos)
+        if i < 0:
+            return None
+        return index.row(), index.column(), i, links[i][0]
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self._press_pos = e.position().toPoint()
+        super().mousePressEvent(e)
+
     def mouseMoveEvent(self, e) -> None:  # noqa: N802
         pos = e.position().toPoint()
         row = self.rowAt(pos.y())
-        if row != self.hover_row:
+        link = self._link_under(pos)
+        hover_link = link[:3] if link else None
+        if row != self.hover_row or hover_link != self.hover_link:
             self.hover_row = row
+            self.hover_link = hover_link
             self.viewport().update()
         col = self.columnAt(pos.x())
-        clickable = row >= 0 and col in (COL_NUM, COL_MORE, COL_ADD, COL_FAV, COL_ARTIST, COL_ALBUM)
+        clickable = (row >= 0 and col in (COL_NUM, COL_MORE, COL_ADD, COL_FAV)) or link is not None
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor)
         super().mouseMoveEvent(e)
 
     def leaveEvent(self, e) -> None:  # noqa: N802
         self.hover_row = -1
+        self.hover_link = None
         self.viewport().update()
         super().leaveEvent(e)
 
@@ -577,10 +835,10 @@ class TrackTable(QTableView):
             self.queueRequested.emit([t], False)
         elif col == COL_MORE:
             self._menu(index, self.visualRect(index).bottomLeft())
-        elif col == COL_ARTIST and t.artist_id:
-            self.artistRequested.emit(t.artist_id)
-        elif col == COL_ALBUM and t.album_id:
-            self.albumRequested.emit(t.album_id)
+        elif col in (COL_ARTIST, COL_ALBUM):
+            link = self._link_under(getattr(self, "_press_pos", QPoint(-1, -1)))
+            if link is not None and link[0] == index.row():
+                (self.artistRequested if col == COL_ARTIST else self.albumRequested).emit(link[3])
 
     def _double_clicked(self, index: QModelIndex) -> None:
         if index.column() in (COL_TITLE, COL_ADDED, COL_TIME):
@@ -616,8 +874,13 @@ class TrackTable(QTableView):
             m.addAction("Track radio", lambda: self.radioRequested.emit(t))
             if t.album_id:
                 m.addAction("Go to album", lambda: self.albumRequested.emit(t.album_id))
-            if t.artist_id:
-                m.addAction("Go to artist", lambda: self.artistRequested.emit(t.artist_id))
+            artists = [(aid, name) for aid, name in t.artist_links() if aid]
+            if len(artists) == 1:
+                m.addAction(f"Go to artist ({artists[0][1]})", lambda: self.artistRequested.emit(artists[0][0]))
+            elif artists:
+                go = m.addMenu("Go to artist")
+                for aid, name in artists:
+                    go.addAction(name, lambda aid=aid: self.artistRequested.emit(aid))
             m.addAction("Copy track link", lambda: self.linkRequested.emit(t))
         m.exec(self.viewport().mapToGlobal(pos))
 
@@ -647,12 +910,31 @@ def card_subtitle(ref: Any) -> str:
     return ""
 
 
+def card_links(ref: Any) -> list[tuple[str | None, str]]:
+    """Artist links shown as a card's subtitle (albums and tracks); [] for everything else."""
+    if isinstance(ref, AlbumRef) and ref.artist and ref.artist_id:
+        return [(ref.artist_id, ref.artist)]
+    if isinstance(ref, TrackRef) and any(aid for aid, _n in ref.artist_links()):
+        return ref.artist_links()
+    return []
+
+
 def card_detail(ref: Any) -> str:
     if isinstance(ref, PlaylistRef) and ref.num_tracks is not None:
         return f"{ref.num_tracks} TRACKS"
     if isinstance(ref, FolderRef):
         return f"{ref.num_items} PLAYLISTS"
     return ""
+
+
+def card_lines(ref: Any, details: bool) -> tuple[str, str]:
+    """(subtitle, detail) under a card. A playlist without an owner has its track count as the subtitle;
+    with details on, the count is shown once (as the detail line), not twice."""
+    detail = card_detail(ref) if details else ""
+    sub = card_subtitle(ref) if card_kind(ref) != "artist" else ""
+    if detail and sub.lower() == detail.lower():
+        sub = ""
+    return sub, detail
 
 
 def card_image(ref: Any) -> str | None:
@@ -740,10 +1022,15 @@ class CardDelegate(QStyledItemDelegate):
             p.setPen(QColor(theme.TEXT))
             p.drawText(QRect(x, r.y() + 10, w, 20), int(Qt.AlignmentFlag.AlignVCenter),
                        _elide(QFontMetrics(bold), card_title(ref), w))
-            p.setFont(small)
-            p.setPen(QColor(theme.MUTED))
-            p.drawText(QRect(x, r.y() + 30, w, 18), int(Qt.AlignmentFlag.AlignVCenter),
-                       _elide(QFontMetrics(small), card_subtitle(ref), w))
+            links = card_links(ref)
+            if links:
+                paint_links(p, small, links, QRect(x, r.y() + 30, w, 18), QColor(theme.MUTED),
+                            self.view.hovered_link(index))
+            else:
+                p.setFont(small)
+                p.setPen(QColor(theme.MUTED))
+                p.drawText(QRect(x, r.y() + 30, w, 18), int(Qt.AlignmentFlag.AlignVCenter),
+                           _elide(QFontMetrics(small), card_subtitle(ref), w))
             p.restore()
             return
         size = self.view.card
@@ -766,11 +1053,14 @@ class CardDelegate(QStyledItemDelegate):
         p.setPen(QColor(theme.TEXT))
         p.drawText(QRect(r.x(), r.y() + size + 8, size, 20), int(align | Qt.AlignmentFlag.AlignVCenter),
                    _elide(QFontMetrics(bold), card_title(ref), size))
-        detail = card_detail(ref) if self.view.details else ""
-        sub = card_subtitle(ref) if kind != "artist" and not (kind == "folder" and detail) else ""
+        sub, detail = card_lines(ref, self.view.details)
         p.setFont(small)
         p.setPen(QColor(theme.MUTED))
-        if sub:
+        links = card_links(ref) if sub else []
+        if links:          # artist name(s) under album/track cards are links to the artist page
+            paint_links(p, small, links, QRect(r.x(), r.y() + size + 28, size, 18), QColor(theme.MUTED),
+                        self.view.hovered_link(index))
+        elif sub:
             p.drawText(QRect(r.x(), r.y() + size + 28, size, 18), int(align | Qt.AlignmentFlag.AlignVCenter),
                        _elide(QFontMetrics(small), sub, size))
         if detail:
@@ -794,23 +1084,90 @@ class CardDelegate(QStyledItemDelegate):
                                   radius)
 
 
-class CardView(QListView):
+def leave_room(area: QAbstractScrollArea, px: int) -> None:
+    """*area* runs on under the floating player bar: keep its scroll bar's handle clear of the bar."""
+    area.verticalScrollBar().setStyleSheet(f"QScrollBar:vertical {{ margin: 2px 2px {px + 2}px 2px; }}"
+                                           if px else "")
+
+
+class RoomListView(QListView):
+    """A list that runs on under the floating player bar: it scrolls *bottom_room* px further, so its last
+    items can be brought clear of the bar."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.bottom_room = 0
+
+    def set_bottom_room(self, px: int) -> None:
+        self.bottom_room = px
+        leave_room(self, px)
+        self.updateGeometries()
+
+    def updateGeometries(self) -> None:  # noqa: N802 - Qt sets the scroll range here; add the room
+        super().updateGeometries()
+        m = self.model()
+        if not self.bottom_room or m is None or not m.rowCount() or \
+                self.verticalScrollMode() != QAbstractItemView.ScrollMode.ScrollPerPixel:
+            return
+        last = self.visualRect(m.index(m.rowCount() - 1, 0))
+        if not last.isValid():
+            return
+        need = last.bottom() + 1 + self.verticalOffset() + self.bottom_room - self.viewport().height()
+        bar = self.verticalScrollBar()
+        if need > bar.maximum():
+            bar.setRange(0, need)
+
+
+def blur_image(img: QImage, radius: float) -> QImage:
+    """A soft (Gaussian-like) blur of *img*. The edges stay solid: the picture is extended past its border
+    before blurring, so nothing fades to transparent there."""
+    m = int(radius * 2) + 1
+    w, h = img.width(), img.height()
+    padded = QImage(w + 2 * m, h + 2 * m, QImage.Format.Format_ARGB32_Premultiplied)
+    p = QPainter(padded)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.drawImage(QRectF(0, 0, padded.width(), padded.height()), img)    # stretched: the edge colours around
+    p.drawImage(m, m, img)
+    p.end()
+    scene = QGraphicsScene()
+    item = scene.addPixmap(QPixmap.fromImage(padded))
+    fx = QGraphicsBlurEffect()
+    fx.setBlurRadius(radius)
+    fx.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
+    item.setGraphicsEffect(fx)
+    out = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    scene.render(p, QRectF(0, 0, w, h), QRectF(m, m, w, h))
+    p.end()
+    return out
+
+
+class CardView(RoomListView):
     """Grid (wrapping) or one-row shelf of album/playlist/folder/artist/mix cards.
 
     A shelf only scrolls sideways for sideways input (touchpad swipe, Shift+wheel, the arrow
     buttons); a normal vertical wheel turn always scrolls the page it sits on.
+
+    Cards stretch a little so a whole number of them fills the width: no empty strip at the right when the
+    window grows or the queue closes (a shelf with only a few items shows them larger instead).
     """
+
+    GAP = 22            # space between cards
+    MAX_GROW = 1.6      # cards grow at most this much over their base size
 
     opened = Signal(object)           # the ref
     playRequested = Signal(object)    # ref (albums, playlists, mixes, tracks)
     queueRequested = Signal(object)   # ref
     collectRequested = Signal(object)  # ref: add to / remove from My Collection (follow artists)
     linkRequested = Signal(object)    # ref
+    artistRequested = Signal(str)     # artist id (clicked the artist name under a card)
 
     def __init__(self, card: int = 176, shelf: bool = False, tiles: bool = False, details: bool = False,
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.card = card
+        self.base_card = card
         self.tiles = tiles
         self.details = details
         self.shelf = shelf
@@ -831,10 +1188,8 @@ class CardView(QListView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         if tiles:
-            self.setGridSize(QSize(card, 70))
             self.setSpacing(0)
-        else:
-            self.setGridSize(QSize(card + 22, card + (80 if details else 66)))
+        self._set_card(card)
         if shelf:
             self.setFlow(QListView.Flow.LeftToRight)
             self.setWrapping(False)
@@ -851,8 +1206,43 @@ class CardView(QListView):
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         images.get_loader().loaded.connect(lambda _url: self.viewport().update())
 
+    def _set_card(self, card: int) -> None:
+        self.card = card
+        if self.tiles:
+            self.setGridSize(QSize(card, 70))
+        else:
+            self.setGridSize(QSize(card + self.GAP, card + (80 if self.details else 66)))
+        if self.shelf:
+            self.setFixedHeight(self.gridSize().height() + 6)
+
+    def _room(self) -> int:
+        """The width the cards share. A grid that scrolls itself always leaves the scroll bar's strip, so
+        the bar coming and going never re-sizes the cards (and can't flip back and forth)."""
+        w = self.maximumViewportSize().width()          # (what QListView lays the cards out in)
+        if self.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded and self.isWrapping():
+            w -= self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, self.verticalScrollBar())
+        return w
+
+    def fill_width(self) -> None:
+        """Stretch the cards so a whole number of them fills the width exactly."""
+        room = self._room() - 1                         # (QListView keeps a row 1 px short of its width)
+        if room <= 0:
+            return
+        gap = 0 if self.tiles else self.GAP
+        slot = self.base_card + gap
+        n = max(1, room // slot)
+        count = self.proxy.rowCount()
+        if (self.shelf or self.tiles) and count:
+            n = min(n, count)                 # one row of a few items: fewer, larger cards fill it
+        card = room // n - gap
+        if not self.tiles:
+            card = min(card, int(self.base_card * self.MAX_GROW))
+        if card != self.card:
+            self._set_card(card)
+
     def set_items(self, items: list[Any]) -> None:
         self.source.set_items(items)
+        self.fill_width()
         if not self.shelf:
             self.updateGeometries()
         if getattr(self, "_auto_fit", False):
@@ -864,12 +1254,15 @@ class CardView(QListView):
     def fit_height(self) -> None:
         """For grids embedded in a scrolling page: as tall as all rows (kept up to date on resize)."""
         self._auto_fit = True
-        per_row = max(1, (self.viewport().width() or self.width()) // self.gridSize().width())
+        self.fill_width()
+        per_row = max(1, (self._room() - 1) // self.gridSize().width())
         rows = (self.proxy.rowCount() + per_row - 1) // per_row
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFixedHeight(max(1, rows) * self.gridSize().height() + 8)
 
     def resizeEvent(self, e) -> None:  # noqa: N802
+        if e.size().width() != e.oldSize().width():
+            self.fill_width()
         super().resizeEvent(e)
         if getattr(self, "_auto_fit", False) and e.size().width() != e.oldSize().width():
             self.fit_height()
@@ -878,7 +1271,10 @@ class CardView(QListView):
         bar = self.horizontalScrollBar()
         start = getattr(bar, "_glide_target", bar.value()) if getattr(bar, "_glide", None) and \
             bar._glide.state() == QPropertyAnimation.State.Running else bar.value()
-        animate_scroll(bar, start + direction * max(200, self.viewport().width() - self.card), 420)
+        slot = self.gridSize().width()
+        per_page = max(1, self.viewport().width() // slot)       # a page of whole cards
+        target = round((start + direction * per_page * slot) / slot) * slot
+        animate_scroll(bar, target, 420)
 
     def wheelEvent(self, e) -> None:  # noqa: N802
         if self.shelf or getattr(self, "_auto_fit", False):
@@ -900,13 +1296,56 @@ class CardView(QListView):
             return
         super().wheelEvent(e)
 
+    # ------------------------------------------------- subtitle artist links
+    def _subtitle_rect(self, idx: QModelIndex) -> QRect:
+        r = self.visualRect(idx)
+        if self.tiles:
+            size = r.height() - 6
+            x = r.x() + size + 12
+            return QRect(x, r.y() + 30, r.right() - x - 12, 18)
+        return QRect(r.x(), r.y() + self.card + 28, self.card, 18)
+
+    def _link_under(self, pos: QPoint) -> tuple[QModelIndex, int, str] | None:
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            return None
+        links = card_links(idx.data(REF_ROLE))
+        if not links:
+            return None
+        small = scaled_font(self.font(), 0.92)
+        i = link_at(QFontMetrics(small), links, self._subtitle_rect(idx), pos)
+        return (idx, i, links[i][0]) if i >= 0 else None
+
+    def hovered_link(self, idx: QModelIndex) -> int:
+        h = getattr(self, "_hover_link", None)
+        return h[1] if h is not None and h[0] == idx.row() else -1
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        link = self._link_under(e.position().toPoint())
+        hover = (link[0].row(), link[1]) if link else None
+        if hover != getattr(self, "_hover_link", None):
+            self._hover_link = hover
+            self.viewport().update()
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e) -> None:  # noqa: N802
+        self._hover_link = None
+        self.viewport().update()
+        super().leaveEvent(e)
+
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        idx = self.indexAt(e.position().toPoint())
+        pos = e.position().toPoint()
+        if e.button() == Qt.MouseButton.LeftButton:
+            link = self._link_under(pos)
+            if link is not None:                 # the artist name under the card -> artist page
+                self.artistRequested.emit(link[2])
+                return
+        idx = self.indexAt(pos)
         if idx.isValid() and not self.tiles and e.button() == Qt.MouseButton.LeftButton:
             ref = idx.data(REF_ROLE)
             r = self.visualRect(idx)
             c = QPoint(r.x() + self.card - 30, r.y() + self.card - 30)
-            if card_kind(ref) not in ("folder", "artist") and (e.position().toPoint() - c).manhattanLength() < 26:
+            if card_kind(ref) not in ("folder", "artist") and (pos - c).manhattanLength() < 26:
                 self.playRequested.emit(ref)
                 return
         super().mousePressEvent(e)
@@ -959,15 +1398,60 @@ class Shelf(QWidget):
         lay.addWidget(self.view)
 
 
-class Backdrop(QWidget):
-    """Page header background: a soft gradient tinted with the cover's average colour (like TIDAL's
-    blurred header), fading into the page background."""
+def _tone(c: QColor, v_lo: float, v_hi: float, s_max: float = 0.6) -> QColor:
+    """*c* with its brightness pulled into [v_lo, v_hi] (white text must stay readable on it)."""
+    h, s, v, _a = c.getHsvF()
+    if h < 0:                                   # grey: no hue
+        h, s = 0.0, 0.0
+    return QColor.fromHsvF(h, min(s_max, s * 1.05), min(v_hi, max(v_lo, v * 0.85)))
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+
+def artwork_colors(img: QImage) -> tuple[QColor, QColor, QColor]:
+    """(top, middle, bottom) accents of a cover, for a background in its colours (like TIDAL's player)."""
+    small = img.scaled(3, 3, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+    def row(y: int) -> QColor:
+        cs = [QColor(small.pixel(x, y)) for x in range(3)]
+        return QColor(sum(c.red() for c in cs) // 3, sum(c.green() for c in cs) // 3, sum(c.blue() for c in cs) // 3)
+
+    return _tone(row(0), 0.30, 0.50), _tone(QColor(small.pixel(1, 1)), 0.24, 0.42, 0.7), _tone(row(2), 0.10, 0.22)
+
+
+class Backdrop(QWidget):
+    """Page background in the cover's colours. Header mode (album/playlist pages): a soft tint fading into
+    black under the header. Full mode (the song page): the whole page in the artwork's accents - lighter at
+    the top, darker below, a glow behind the cover - cross-fading when the track changes."""
+
+    def __init__(self, parent: QWidget | None = None, full: bool = False) -> None:
         super().__init__(parent)
+        self.full = full
         self._color = QColor("#1b1b1b")
+        dark = QColor(theme.BG)
+        self._colors = (QColor("#1b1b1b"), QColor("#161616"), dark)
+        self._from = self._colors
+        self._mix = 1.0
+        self._fade = QVariantAnimation(self)
+        self._fade.setDuration(700)
+        self._fade.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.valueChanged.connect(self._step)
         self._url: str | None = None
         images.get_loader().loaded.connect(self._loaded)
+
+    def _step(self, v) -> None:
+        self._mix = float(v)
+        self.update()
+
+    def colors(self) -> tuple[QColor, QColor, QColor]:
+        """The colours on screen right now (mid-fade too)."""
+        t = self._mix
+
+        def mix(a: QColor, b: QColor) -> QColor:
+            return QColor(round(a.red() + (b.red() - a.red()) * t), round(a.green() + (b.green() - a.green()) * t),
+                          round(a.blue() + (b.blue() - a.blue()) * t))
+
+        return tuple(mix(a, b) for a, b in zip(self._from, self._colors))  # type: ignore[return-value]
 
     def set_image(self, url: str | None) -> None:
         self._url = sized_image(url, 160) if url else None
@@ -983,13 +1467,23 @@ class Backdrop(QWidget):
                                           Qt.TransformationMode.SmoothTransformation)
         c = QColor(img.pixel(0, 0))
         h, s, v, _a = c.getHsvF()
-        self._color = QColor.fromHsvF(h, min(1.0, s * 1.1), min(0.42, max(0.18, v * 0.6)))
+        self._color = QColor.fromHsvF(max(h, 0.0), min(1.0, s * 1.1), min(0.42, max(0.18, v * 0.6)))
+        if self.full:
+            self._from = self.colors()
+            self._colors = artwork_colors(pm.toImage())
+            self._mix = 0.0
+            self._fade.stop()
+            self._fade.start()
         self.update()
 
     FADE = 620   # px: the tint fades out under the header, the rest of the page stays black
 
     def paintEvent(self, e) -> None:  # noqa: N802
         p = QPainter(self)
+        if self.full:
+            self._paint_full(p)
+            p.end()
+            return
         p.fillRect(self.rect(), QColor(theme.BG))
         h = min(self.height(), self.FADE)
         g = QLinearGradient(0, 0, 0, h)
@@ -998,3 +1492,43 @@ class Backdrop(QWidget):
         g.setColorAt(1.0, QColor(theme.BG))
         p.fillRect(0, 0, self.width(), h, g)
         p.end()
+
+    def _paint_full(self, p: QPainter) -> None:
+        """Gradients are slow to fill; once the colours settle, the page is drawn once and then copied (the
+        cover's tilt and the player bar repaint small parts of it many times a second)."""
+        if self._fade.state() == QVariantAnimation.State.Running:
+            self._draw_full(p)
+            return
+        dpr = self.devicePixelRatioF()
+        key = (self.width(), self.height(), dpr, tuple(c.rgb() for c in self._colors))
+        if key != getattr(self, "_cache_key", None):
+            pm = QPixmap(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            q = QPainter(pm)
+            self._draw_full(q)
+            q.end()
+            self._cache, self._cache_key = pm, key
+        p.drawPixmap(0, 0, self._cache)
+
+    def _draw_full(self, p: QPainter) -> None:
+        from PySide6.QtGui import QRadialGradient
+
+        top, mid, bottom = self.colors()
+        w, h = self.width(), self.height()
+        g = QLinearGradient(0, 0, 0, h)
+        g.setColorAt(0.0, top)
+        g.setColorAt(0.5, QColor((top.red() + bottom.red() * 2) // 3, (top.green() + bottom.green() * 2) // 3,
+                                 (top.blue() + bottom.blue() * 2) // 3))
+        g.setColorAt(1.0, bottom)
+        p.fillRect(self.rect(), g)
+        glow = QRadialGradient(w * 0.3, h * 0.5, max(w, h) * 0.55)       # behind the cover
+        c = QColor(mid)
+        c.setAlpha(120)
+        glow.setColorAt(0.0, c)
+        c.setAlpha(0)
+        glow.setColorAt(1.0, c)
+        p.fillRect(self.rect(), glow)
+        shade = QLinearGradient(0, h * 0.8, 0, h)                         # settle into the player bar
+        shade.setColorAt(0.0, QColor(0, 0, 0, 0))
+        shade.setColorAt(1.0, QColor(0, 0, 0, 90))
+        p.fillRect(self.rect(), shade)

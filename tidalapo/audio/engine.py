@@ -210,3 +210,8 @@ class PlaybackEngine(ABC):
     def status(self) -> EngineStatus: ...
     @abstractmethod
     def shutdown(self) -> None: ...
+
+    def is_playing(self) -> bool:
+        """Playing, or about to start by itself (paused and stopped -> False)."""
+        st = self.status()
+        return st.loaded and not st.paused

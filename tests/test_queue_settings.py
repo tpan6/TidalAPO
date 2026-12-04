@@ -82,3 +82,45 @@ def test_settings_round_trip_and_gapless_yes_rejected(tmp_path):
     s2 = AppSettings.load(p)
     assert s2.gapless == "no" and s2.volume == 100.0 and s2.repeat == "off"
     assert AppSettings.load(tmp_path / "missing.json") == AppSettings()
+
+
+def test_queue_snapshot_round_trip_keeps_shuffle_order(tmp_path):
+    from tidalapo.providers.base import track_from_dict, track_to_dict
+
+    duo = TrackRef("tidal", "9", "Duet", "Ann, Bob", "LP", 200.0, "HI_RES_LOSSLESS", album_id="7", artist_id="1",
+                   cover="https://x/320x320.jpg", explicit=True, artists=(("1", "Ann"), ("2", "Bob")))
+    back = track_from_dict(track_to_dict(duo))
+    assert back == duo and back.artists == duo.artists and back.cover == duo.cover and back.explicit
+    assert track_from_dict({"id": "1"}) is None and track_from_dict("junk") is None
+
+    q = PlayQueue()
+    tracks = [TrackRef("tidal", str(i), f"T{i}") for i in range(10)]
+    q.replace(tracks, 3, "My Mix")
+    q.set_shuffle(True)
+    snap = json.loads(json.dumps(q.snapshot()))                  # survives the settings file
+    r = PlayQueue(shuffled=True)
+    assert r.restore(snap)
+    assert [t.id for t in r.items] == [t.id for t in q.items] and r.index == q.index and r.context == "My Mix"
+    r.set_shuffle(False)                                          # the original order comes back after a restart
+    assert [t.id for t in r.items[r.index + 1:]] == ["4", "5", "6", "7", "8", "9"]
+
+    big = PlayQueue()
+    big.replace([TrackRef("tidal", str(i), f"T{i}") for i in range(1000)], 700)
+    snap = big.snapshot(max_items=500)
+    assert len(snap["tracks"]) == 500 and snap["tracks"][snap["index"]]["id"] == "700"
+    assert not PlayQueue().restore({"tracks": [{"bad": 1}]})
+
+    p = tmp_path / "s.json"
+    s = AppSettings(last_session={"queue": snap, "position": 42.0})
+    s.save(p)
+    assert AppSettings.load(p).last_session["position"] == 42.0
+    p.write_text(json.dumps({"last_session": "junk"}))
+    assert AppSettings.load(p).last_session == {}
+
+
+def test_output_mode_setting_is_validated(tmp_path):
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"output_mode": {"wasapi/{k11}": "line", "x": "phone", "y": 3}}))
+    assert AppSettings.load(p).output_mode == {"wasapi/{k11}": "line"}
+    p.write_text(json.dumps({"output_mode": "junk"}))
+    assert AppSettings.load(p).output_mode == {}
