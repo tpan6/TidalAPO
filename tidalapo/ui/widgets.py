@@ -680,7 +680,11 @@ class TrackTable(QTableView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda pos: self._menu(self.indexAt(pos), pos))
         smooth(self)
-        images.get_loader().loaded.connect(lambda _url: self.viewport().update())
+        images.get_loader().loaded.connect(self._image_loaded)
+
+    def _image_loaded(self, _url: str) -> None:
+        # (a method, not a lambda: Qt drops the connection when the table is deleted with its page)
+        self.viewport().update()
 
     # ---------------------------------------------------------------- data
     def set_tracks(self, tracks: list[TrackRef], numbers: list[int] | None = None) -> None:
@@ -1204,7 +1208,11 @@ class CardView(RoomListView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
-        images.get_loader().loaded.connect(lambda _url: self.viewport().update())
+        images.get_loader().loaded.connect(self._image_loaded)
+
+    def _image_loaded(self, _url: str) -> None:
+        # (a method, not a lambda: Qt drops the connection when the cards are deleted with their page)
+        self.viewport().update()
 
     def _set_card(self, card: int) -> None:
         self.card = card

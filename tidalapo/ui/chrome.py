@@ -1134,7 +1134,7 @@ class PlayerBar(QWidget):
         handled = super().event(e)
         if e.type() in (QEvent.Type.Polish, QEvent.Type.StyleChange):
             # (the style sheet clears "opaque" whenever it styles the bar; the glass covers every pixel)
-            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not self.immersive)
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not getattr(self, "immersive", False))
         return handled
 
     def set_immersive(self, on: bool) -> None:
@@ -1193,9 +1193,9 @@ class PlayerBar(QWidget):
 
     def refresh_glass(self, delay: int = 0) -> None:
         """Re-take the glass within *delay* ms (several requests in a row make one)."""
-        self._glass_dirty = True
-        if self.immersive or self._behind is None:
+        if getattr(self, "_behind", None) is None or self.immersive:     # (not built / not over a page yet)
             return
+        self._glass_dirty = True
         since = time.monotonic() - self._glass_at
         delay = max(delay, int((self.GLASS_GAP - since) * 1000) + 1) if since < self.GLASS_GAP else delay
         t = self._glass_timer
