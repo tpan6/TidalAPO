@@ -996,14 +996,56 @@ def test_shuffle_starts_on_a_random_song(app, tmp_path, monkeypatch):
         pump(app, 0.3)
 
 
-def test_zoom_keys_reopen_the_app_at_the_new_size(app, tmp_path, monkeypatch):
+def _press(w, keys):                                    # through the real key actions (as the keyboard does)
+    from PySide6.QtGui import QKeySequence
+
+    for a in w.actions():
+        if any(sc.matches(QKeySequence(keys)) == QKeySequence.SequenceMatch.ExactMatch for sc in a.shortcuts()):
+            a.trigger()
+            return
+    raise AssertionError(f"no action for {keys}")
+
+
+def test_zoom_keys_resize_everything_in_the_running_window(app, tmp_path, monkeypatch):
+    from tidalapo.ui import live_zoom
+
+    if not live_zoom.available():
+        pytest.skip("this Qt build has no live scaling: the app reopens instead (next test)")
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    monkeypatch.setattr(live_zoom, "largest_fitting", lambda *a: 3.0)     # (the offscreen screen is tiny)
+    try:
+        w.resize(1300, 800)
+        pump(app, 0.3)
+        width = w.width()
+        _press(w, "Ctrl+=")
+        _press(w, "Ctrl+=")                               # two quick presses: one re-layout, at 120 %
+        assert pump(app, 2, lambda: live_zoom.current() == 1.2)
+        assert not w._zoom_timer.isActive() and w._relaunch is None     # no restart
+        assert c.settings.ui_scale == 1.2 and abs(w.width() - width / 1.2) <= 2   # same on screen, fewer px
+        _press(w, "Ctrl+0")
+        assert pump(app, 2, lambda: live_zoom.current() == 1.0) and abs(w.width() - width) <= 2
+        monkeypatch.setattr(live_zoom, "largest_fitting", lambda *a: 1.27)    # a small screen: capped
+        _press(w, "Ctrl+=")
+        _press(w, "Ctrl+=")
+        _press(w, "Ctrl+=")
+        assert pump(app, 2, lambda: live_zoom.current() == 1.25) and "fits this screen" in w.toast.text()
+    finally:
+        live_zoom.apply(1.0)                               # (the scale is process-wide: leave it as it was)
+        w.close()
+        pump(app, 0.3)
+
+
+def test_zoom_keys_reopen_the_app_where_qt_cannot_rescale(app, tmp_path, monkeypatch):
     from PySide6.QtCore import QProcess
 
     from tidalapo.app import relaunch_argv
+    from tidalapo.ui import live_zoom
 
     argv = relaunch_argv(["--resume"])
     assert argv[-1] == "--resume" and argv[1].endswith("launch_tidalapo.pyw")
 
+    monkeypatch.setattr(live_zoom, "available", lambda: False)
     files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
     w, c, _ = make_window(app, tmp_path, files)
     started = []
@@ -1297,3 +1339,82 @@ def test_deleted_cards_stop_listening_for_artwork(app):
         assert not errors
     finally:
         sys.excepthook = old_hook
+
+
+def test_eq_for_all_of_windows_through_equalizer_apo(app, tmp_path, monkeypatch):
+    from tidalapo.eq import system_eq
+
+    guid = "{1c325b8c-8b1f-4677-b782-407c8f4ce97f}"
+    apo = tmp_path / "apo"
+    apo.mkdir()
+    users = b"# Include: He6.txt\r\n"
+    (apo / "config.txt").write_bytes(users)
+    monkeypatch.setenv("TIDALAPO_APO_CONFIG_DIR", str(apo))
+    monkeypatch.setattr(system_eq, "apo_devices", lambda: {guid: "Speakers (FiiO K11)"})
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files, device=f"wasapi/{guid}", exclusive=True)
+    try:
+        assert not (apo / "TidalAPO.txt").exists() and (apo / "config.txt").read_bytes() == users   # off: untouched
+        c.set_graphic_gains("graphic10", [4.0] + [0.0] * 9)
+        assert w.system_eq_box.switch.isEnabled()
+        w.system_eq_box.switch.click()                                      # on, through the switch
+        assert c.settings.system_eq and system_eq.include_present(apo)
+        text = (apo / "TidalAPO.txt").read_text()
+        assert f"Device: {guid}" in text and "Filter 1: ON PK Fc 31" in text and "Gain 4 dB" in text
+        assert (apo / "config.txt").read_bytes().startswith(users)
+        # exclusive mode bypasses Equalizer APO: TidalAPO applies the EQ itself
+        assert pump(app, 3, lambda: c.engine.status().eq_enabled)
+        c.set_output(exclusive=False)                     # shared: Equalizer APO applies it, TidalAPO doesn't
+        assert pump(app, 3, lambda: not c.engine.status().eq_enabled)
+        c.set_output_mode("line")                         # line out: no EQ anywhere
+        assert pump(app, 3, lambda: "Filter" not in (apo / "TidalAPO.txt").read_text())
+        assert "line out" in (apo / "TidalAPO.txt").read_text()
+        c.set_output_mode("phone")
+        assert pump(app, 3, lambda: "Filter 1" in (apo / "TidalAPO.txt").read_text())
+        (apo / "config.txt").write_bytes(users)            # Peace rewrote config.txt: the line comes back
+        assert pump(app, 4, lambda: system_eq.include_present(apo))
+        w.system_eq_box.switch.click()                     # off: TidalAPO's line and file go, the user's stay
+        assert (apo / "config.txt").read_bytes() == users and not (apo / "TidalAPO.txt").exists()
+        assert pump(app, 3, lambda: c.engine.status().eq_enabled)   # shared mode without it: TidalAPO again
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_start_with_windows_switch(app, tmp_path):
+    from tidalapo import autostart
+
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        assert not w.autostart_switch.isChecked() and not autostart.is_enabled()
+        w.autostart_switch.click()
+        assert autostart.is_enabled() and w.autostart_note.text()
+        w.autostart_switch.click()
+        assert not autostart.is_enabled() and not w.autostart_note.isVisibleTo(w)
+    finally:
+        autostart.set_enabled(False)
+        w.close()
+        pump(app, 0.3)
+
+
+def test_window_tells_the_media_controls_what_plays(app, tmp_path):
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files)
+    try:
+        assert not w.media.active                          # (offscreen: no real Windows session in the tests)
+        t = TrackRef("tidal", "9", "Envy You", "Mimmi Bangoura", "Envy You", 201.0,
+                     cover="https://resources.tidal.com/images/a/b/c/320x320.jpg")
+        c.queue.replace([t], 0, "Mix")
+        c.queueChanged.emit()
+        c.currentChanged.emit(0)
+        assert w.media._track[:3] == ("Envy You", "Mimmi Bangoura", "Envy You")
+        assert w.media._track[3].endswith("/640x640.jpg") and w.media._track[4] == 201.0
+        w._on_status(c.engine.status())
+        assert w.media._state == "paused"                  # a track, not playing
+        c.clear_queue()
+        pump(app, 0.3)
+        assert w.media._track[0] == "" and w.media._state == "closed"
+    finally:
+        w.close()
+        pump(app, 0.3)

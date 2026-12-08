@@ -1078,12 +1078,19 @@ class EqualizerPage(_SettingsPage):
     key = "eq"
 
     def __init__(self, win: "MainWindow") -> None:
-        from .eq_editors import EqualizerView
+        from .eq_editors import EqualizerView, SystemEqBox
 
         win.eq_view = EqualizerView(win.c, win.eq_panel, win.device_label)
+        win.system_eq_box = SystemEqBox(win.c)       # the same EQ for every other app (Equalizer APO)
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(18)
+        lay.addWidget(win.eq_view)
+        lay.addWidget(win.system_eq_box)
         super().__init__(win, "Equalizer", "Applied inside TidalAPO in 64-bit float, after decoding and before the "
                          "DAC - in exclusive mode Windows bypasses Equalizer APO, so the EQ is applied exactly once. "
-                         "Every output device keeps its own EQ.", win.eq_view)
+                         "Every output device keeps its own EQ.", box)
 
 
 class OutputPage(_SettingsPage):
@@ -1176,4 +1183,16 @@ class AccountPage(_SettingsPage):
         row2.addWidget(win.diag_btn)
         row2.addStretch(1)
         lay.addLayout(row2)
+        from .eq_editors import Switch
+
+        start = QHBoxLayout()                       # start with Windows (macOS: at login)
+        start.setSpacing(10)
+        win.autostart_switch = Switch()
+        start.addWidget(win.autostart_switch)
+        start.addWidget(label("Start TidalAPO when I sign in (minimized)"))
+        start.addStretch(1)
+        lay.addSpacing(6)
+        lay.addLayout(start)
+        win.autostart_note = label("", "muted", wrap=True)
+        lay.addWidget(win.autostart_note)
         super().__init__(win, "Account", "", box)

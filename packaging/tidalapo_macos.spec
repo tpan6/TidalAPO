@@ -42,6 +42,7 @@ HIDDEN = [
     "tidalapo.probes.local_playback",
     "tidalapo.probes.tidal_route",
     "tidalapo.tools.selftest",
+    "MediaPlayer",                  # media keys / Now Playing (imported when the window opens)
 ]
 EXCLUDES = ["tkinter", "numpy", "pytest", "IPython", "matplotlib"]
 DATAS = [(str(ROOT / "README.md"), "."), (str(ROOT / "LICENSE"), "."), (str(ROOT / "docs"), "docs")]

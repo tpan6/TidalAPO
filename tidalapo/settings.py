@@ -38,6 +38,8 @@ class AppSettings:
     #: Output mode per device, set by hand to match the DAC: "line" bypasses the EQ (absent = "phone").
     #: DACs like the FiiO K11 don't tell the computer whether phone out or line out is selected.
     output_mode: dict = field(default_factory=dict)
+    #: The EQ also for the rest of Windows, through Equalizer APO (see tidalapo/eq/system_eq.py).
+    system_eq: bool = False
     #: Size of everything (Ctrl + / Ctrl - / Ctrl 0): Qt's scale factor, applied when the app starts.
     ui_scale: float = 1.0
     #: Window size and position (QWidget.saveGeometry, base64).

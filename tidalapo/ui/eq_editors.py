@@ -1024,3 +1024,76 @@ class EqualizerView(QWidget):
         name, ok = QInputDialog.getText(self, "Save EQ as preset", "Preset name:", text=default)
         if ok and name.strip():
             self.c.save_preset(name.strip())
+
+
+class SystemEqBox(QFrame):
+    """"All of Windows": the same EQ for every other app, through Equalizer APO (Windows only)."""
+
+    def __init__(self, c: "Controller") -> None:
+        import sys
+
+        super().__init__()
+        self.c = c
+        self.setObjectName("systemEq")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.switch = Switch()
+        self.switch.setChecked(c.settings.system_eq)
+        self.switch.toggled.connect(c.set_system_eq)
+        head.addWidget(self.switch)
+        head.addWidget(label("Apply to all of Windows", "h3"))
+        head.addStretch(1)
+        lay.addLayout(head)
+        self.info = label("", "muted", wrap=True)
+        self.info.setTextFormat(Qt.TextFormat.PlainText)
+        lay.addWidget(self.info)
+        self.note = label("", "infoNote", wrap=True)
+        lay.addWidget(self.note)
+        self._mac = sys.platform == "darwin"
+        for sig in (c.systemEqChanged, c.deviceEqChanged, c.outputModeChanged):
+            sig.connect(lambda *_a: self.refresh())
+        self.refresh()
+
+    def refresh(self) -> None:
+        from tidalapo.eq import system_eq
+
+        c = self.c
+        self.switch.blockSignals(True)
+        self.switch.setChecked(c.settings.system_eq)
+        self.switch.blockSignals(False)
+        notes: list[str] = []
+        folder = system_eq.config_dir()
+        devices = c.apo_devices() if folder is not None else {}
+        if self._mac:
+            text = ("Not available on macOS: other apps' sound can only be EQ'd with a system audio driver. "
+                    "The EQ applies to TidalAPO's own playback.")
+        elif folder is None:
+            text = ("Uses Equalizer APO (free) to EQ every app, not just TidalAPO. Install it and pick your DAC "
+                    "in its Configurator, then switch this on.")
+        elif not devices:
+            text = ("Equalizer APO is installed but not on any playback device yet: pick your DAC in its "
+                    "Configurator (Equalizer APO's own setup), then switch this on.")
+        else:
+            names = ", ".join(devices.values())
+            text = (f"Other apps get each device's EQ too, through Equalizer APO (installed on: {names}) - also "
+                    "while TidalAPO is closed and from the moment Windows starts. TidalAPO's own playback gets it "
+                    "once: in exclusive mode from TidalAPO, in shared mode from Equalizer APO. Line out: no EQ "
+                    "anywhere. TidalAPO only adds one Include line to Equalizer APO's config.txt and keeps its "
+                    f"own {system_eq.INCLUDE_FILE} there.")
+            if c.settings.system_eq:
+                if system_eq.device_guid(c.settings.device) not in devices:
+                    notes.append("Equalizer APO isn't installed on the device TidalAPO plays to now, so other apps "
+                                 "on it play without this EQ.")
+                others = system_eq.other_active_lines(folder)
+                if others:
+                    notes.append("Equalizer APO's config.txt has other active lines too - their EQ adds to this one: "
+                                 + "; ".join(others[:3]) + (" ..." if len(others) > 3 else ""))
+                if c.system_eq_error():
+                    notes.append(c.system_eq_error())
+        self.switch.setEnabled(not self._mac and folder is not None and bool(devices))
+        self.info.setText(text)
+        self.note.setText("\n".join(notes))
+        self.note.setVisible(bool(notes))

@@ -14,6 +14,7 @@ dependencies = [
     "PySide6-Essentials==6.11.3",
     "tidalapi==0.8.11",
     "keyring==25.7.0",
+    "pyobjc-framework-MediaPlayer==13.1; sys_platform == 'darwin'",   # macOS media keys / Now Playing
 ]
 
 [project.optional-dependencies]

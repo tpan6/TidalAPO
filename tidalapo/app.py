@@ -99,7 +99,7 @@ def apply_ui_scale() -> float:
 
 def relaunch_argv(extra: list[str]) -> list[str]:
     """The command line that starts this same TidalAPO again (frozen build or source checkout)."""
-    args = [a for a in sys.argv[1:] if a != "--resume"] + extra
+    args = [a for a in sys.argv[1:] if a not in ("--resume", "--minimized")] + extra   # (zoom: window open)
     if getattr(sys, "frozen", False):
         return [sys.executable, *args]
     python = Path(sys.executable)
@@ -137,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=__version__)
     ap.add_argument("--stamp-shortcut", nargs="+", metavar="LNK", help=argparse.SUPPRESS)  # create_shortcuts.ps1
     ap.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)   # zoom restart: keep playing
+    ap.add_argument("--minimized", action="store_true", help="start minimized (used when starting with Windows)")
     args = ap.parse_args(argv)
     if args.stamp_shortcut:
         from tidalapo import winshell
@@ -163,7 +164,10 @@ def main(argv: list[str] | None = None) -> int:
         from tidalapo.ui.main_window import MainWindow
 
         window = MainWindow(controller)
-        window.show()
+        if args.minimized:
+            window.showMinimized()          # started with Windows: in the taskbar / Dock, no window popping up
+        else:
+            window.show()
     except Exception as exc:
         log.exception("could not open the window")
         QMessageBox.critical(None, "TidalAPO", f"TidalAPO could not open its window:\n{exc}\n\n"
@@ -175,6 +179,9 @@ def main(argv: list[str] | None = None) -> int:
     winshell.set_window_identity(int(window.winId()))   # taskbar: "TidalAPO", its icon, pins TidalAPO itself
     if args.resume and (controller.settings.last_session or {}).get("playing"):
         controller.resume_playback_when_ready()
+    from tidalapo import autostart
+
+    autostart.refresh()                     # (start-up entry follows this copy if it moved)
     return app.exec()
 
 

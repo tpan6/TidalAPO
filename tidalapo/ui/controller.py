@@ -16,6 +16,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from tidalapo.audio.engine import AudioDevice, EngineStatus, OutputSettings, PlaybackEngine, PlaybackItem
 from tidalapo.eq import ApoImportResult, EqPreset, analyse, parse_apo_file
 from tidalapo.eq.device_eq import MODE_LABELS, DeviceEq, ParamFilter, filters_from_preset
+from tidalapo.eq import system_eq
 from tidalapo.eq.presets import PresetStore
 from tidalapo.logsafe import redact
 from tidalapo.player.queue import PlayQueue
@@ -67,6 +68,7 @@ class Controller(QObject):
     modesChanged = Signal(bool, str)      # shuffle, repeat mode ("off" | "all" | "one")
     collectionChanged = Signal(object)    # set[str]: "library", "tracks", "albums", "artists", "playlist:<id>"
     playlistsChanged = Signal()           # playlist_groups (for "Add to playlist") reloaded
+    systemEqChanged = Signal()            # "Apply to all of Windows" switched, or Equalizer APO's files changed
 
     SYNC_INTERVAL_MS = 120_000
     SESSION_SAVE_MS = 30_000          # while playing, remember the spot this often (survives a crash)
@@ -112,6 +114,14 @@ class Controller(QObject):
         self._eq_timer.setSingleShot(True)
         self._eq_timer.setInterval(90)          # live EQ edits (dragging) are applied at most ~11x/s
         self._eq_timer.timeout.connect(self._apply_eq)
+        # The EQ for the rest of Windows (Equalizer APO): written a moment after the EQ stops changing
+        self._apo_devices: dict[str, str] | None = None
+        self._sys_timer = QTimer(self)
+        self._sys_timer.setSingleShot(True)
+        self._sys_timer.setInterval(300)
+        self._sys_timer.timeout.connect(self.write_system_eq)
+        self._sys_error = ""
+        self._apo_watch = None
         if not settings.device_eq and settings.eq_preset:   # one-time migration of the old global EQ
             settings.device_eq[settings.device] = DeviceEq(enabled=settings.eq_enabled, mode="preset",
                                                            preset=settings.eq_preset).to_dict()
@@ -122,6 +132,8 @@ class Controller(QObject):
         self._session_timer.timeout.connect(self._autosave_session)
         self._session_timer.start()
         self.restore_last_session()
+        self.write_system_eq()                    # (puts TidalAPO's line back if something rewrote config.txt)
+        self._watch_apo_config()
 
     # ----------------------------------------------- engine listener (any thread)
     def on_status(self, status: EngineStatus) -> None:
@@ -679,8 +691,108 @@ class Controller(QObject):
         st = self.eq_state()
         preset = self.effective_preset()
         enabled = st.enabled and not self.is_line_out() and preset is not None and not preset.is_flat
-        self.engine.set_eq(preset, enabled)
+        # In shared mode the audio passes through Windows' audio engine, where Equalizer APO applies this
+        # same EQ when "all of Windows" is on: then TidalAPO leaves it out (applied once, never twice).
+        # Exclusive mode bypasses Equalizer APO, so there TidalAPO always applies it itself.
+        own = enabled and not (self.system_eq_covers() and not self.settings.exclusive)
+        self.engine.set_eq(preset, own)
         self.eqChanged.emit(preset, enabled)
+        if hasattr(self, "_sys_timer"):
+            self._sys_timer.start()
+
+    # ------------------------------------------------ all of Windows (Equalizer APO)
+    def apo_devices(self, refresh: bool = False) -> dict[str, str]:
+        """Playback devices Equalizer APO is installed on: {endpoint GUID: name}."""
+        if self._apo_devices is None or refresh:
+            self._apo_devices = system_eq.apo_devices()
+        return self._apo_devices
+
+    def system_eq_covers(self, device: str | None = None) -> bool:
+        """Does Equalizer APO apply this device's EQ to Windows' audio (shared mode, other apps)?"""
+        if not self.settings.system_eq or system_eq.config_dir() is None:
+            return False
+        return system_eq.device_guid(device or self.settings.device) in self.apo_devices()
+
+    def set_system_eq(self, on: bool) -> None:
+        self.settings.system_eq = bool(on)
+        self.apo_devices(refresh=True)
+        self._apply_eq()
+        self.write_system_eq()
+        self.systemEqChanged.emit()
+
+    def system_eq_error(self) -> str:
+        return self._sys_error
+
+    def _device_key(self, guid: str) -> str:
+        """The device id TidalAPO uses for an Equalizer APO device (its settings may spell it differently)."""
+        for key in [self.settings.device, *self.settings.device_eq, *self.settings.output_mode]:
+            if system_eq.device_guid(key) == guid:
+                return key
+        return f"wasapi/{guid}"
+
+    def _system_preset(self, device: str) -> tuple[EqPreset | None, str]:
+        """(the EQ *device* plays with, or None, and a label for it): what Equalizer APO should apply."""
+        st = DeviceEq.from_dict(self.settings.device_eq.get(device))
+        if self.output_mode(device) == "line":
+            return None, "line out"
+        if not st.enabled:
+            return None, "EQ off"
+        if device == self.settings.device:
+            preset = self.effective_preset()
+        else:
+            library = None
+            if st.mode == "preset" and st.preset in self.presets.names():
+                try:
+                    library = self.presets.load(st.preset).preset
+                except Exception:
+                    library = None
+            preset = st.build(f"{MODE_LABELS[st.mode]} EQ", library)
+        if preset is None or preset.is_flat:
+            return None, "flat"
+        return preset, (st.preset or preset.name) if st.mode == "preset" else MODE_LABELS[st.mode]
+
+    def write_system_eq(self) -> None:
+        """Bring Equalizer APO's TidalAPO.txt (and the Include line) in step with the EQ - or take them out
+        when "all of Windows" is off. Only TidalAPO's own line and file are ever touched."""
+        self._sys_timer.stop()
+        folder = system_eq.config_dir()
+        if folder is None:
+            return
+        try:
+            if not self.settings.system_eq:
+                system_eq.uninstall(folder)
+                self._sys_error = ""
+                return
+            sections = []
+            for guid, name in sorted(self.apo_devices().items()):
+                preset, what = self._system_preset(self._device_key(guid))
+                sections.append(system_eq.Section(guid, f"{name} - {what}", preset))
+            if system_eq.install(folder, system_eq.render(sections)):
+                log.info("Equalizer APO: TidalAPO.txt updated (%d device(s))", len(sections))
+            self._sys_error = ""
+        except OSError as exc:
+            msg = f"Could not update Equalizer APO's config ({folder}): {exc}"
+            if msg != self._sys_error:
+                self.message.emit("error", msg)
+            self._sys_error = msg
+        self.systemEqChanged.emit()
+
+    def _watch_apo_config(self) -> None:
+        """Peace or Equalizer APO's editor may rewrite config.txt: put TidalAPO's line back when it goes."""
+        folder = system_eq.config_dir()
+        if folder is None:
+            return
+        from PySide6.QtCore import QFileSystemWatcher
+
+        self._apo_watch = QFileSystemWatcher([str(folder / "config.txt")], self)
+
+        def changed(path: str) -> None:
+            if path not in self._apo_watch.files():           # (replaced, not edited: watch the new file)
+                self._apo_watch.addPath(path)
+            if self.settings.system_eq and not system_eq.include_present(folder):
+                self._sys_timer.start()
+            self.systemEqChanged.emit()
+        self._apo_watch.fileChanged.connect(changed)
 
     def _apply_eq_soon(self, live: bool) -> None:
         if live:
@@ -836,6 +948,7 @@ class Controller(QObject):
         playing = self.is_playing()      # reopening keeps this: paused stays paused, playing keeps playing
         if device is not None:
             s.device = device
+        exclusive_changed = exclusive is not None and bool(exclusive) != s.exclusive
         if exclusive is not None:
             s.exclusive = bool(exclusive)
         if allow_resampling is not None:
@@ -846,6 +959,8 @@ class Controller(QObject):
             self._apply_eq()
             self.deviceEqChanged.emit()
             self.outputModeChanged.emit(self.output_mode())
+        elif exclusive_changed:          # shared mode: Equalizer APO may take over the EQ (or hand it back)
+            self._apply_eq()
         st = self.last_status
         if st and (st.loaded or st.needs_reload) and self.queue.current() is not None:
             self.reload_current(autoplay=playing)

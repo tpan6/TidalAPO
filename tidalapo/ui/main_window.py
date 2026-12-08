@@ -45,6 +45,7 @@ from tidalapo.tools.signals import write_rate_set
 
 from . import icons, images, theme
 from .chrome import PlayerBar, QueuePanel, Sidebar, TopBar
+from .media_controls import MediaControls
 from .taskbar import TaskbarControls
 from .controller import Controller
 from .eq_panel import EqPanel
@@ -124,13 +125,10 @@ def _playlists_changed(changes: set[str]) -> bool:
 
 
 def _running_scale() -> float:
-    """The scale factor this process started with (see tidalapo.app.apply_ui_scale)."""
-    import os
+    """The scale factor in use (set at startup by tidalapo.app.apply_ui_scale, or since by Ctrl + / -)."""
+    from .live_zoom import current
 
-    try:
-        return round(float(os.environ.get("QT_SCALE_FACTOR", "1")), 2)
-    except ValueError:
-        return 1.0
+    return current()
 
 
 class MainWindow(QMainWindow):
@@ -143,6 +141,15 @@ class MainWindow(QMainWindow):
         # previous / play-pause / next on the taskbar thumbnail (Windows) or the Dock menu (macOS). First:
         # Windows can send the window messages (nativeEvent) while the rest of it is still being built.
         self.taskbar = TaskbarControls(self, controller.previous, controller.toggle_play, lambda: controller.next())
+        # the keyboard's media keys (Fn + play/pause, next, previous) and Windows' media pop-up / macOS Now Playing
+        self.media = MediaControls(self, {
+            "play": lambda: controller.is_playing() or controller.toggle_play(),
+            "pause": lambda: controller.is_playing() and controller.toggle_play(),
+            "toggle": controller.toggle_play,
+            "stop": controller.stop,
+            "next": lambda: controller.next(),
+            "previous": controller.previous,
+        })
         app = QApplication.instance()
         if app is not None and not app.styleSheet():
             app.setStyleSheet(theme.STYLE)
@@ -259,6 +266,10 @@ class MainWindow(QMainWindow):
         self._zoom_timer.setSingleShot(True)
         self._zoom_timer.setInterval(900)
         self._zoom_timer.timeout.connect(self._apply_zoom)
+        self._zoom_live = QTimer(self)                 # live zoom: one re-layout for a burst of key presses
+        self._zoom_live.setSingleShot(True)
+        self._zoom_live.setInterval(40)
+        self._zoom_live.timeout.connect(self._apply_live_zoom)
         self._relaunch: list[str] | None = None
         if controller.settings.window_geometry:
             from PySide6.QtCore import QByteArray
@@ -267,6 +278,9 @@ class MainWindow(QMainWindow):
 
         self._connect()
         QTimer.singleShot(1500, lambda: self.taskbar.added or self.taskbar.add_buttons())
+        if QApplication.platformName() != "offscreen":      # (needs a real window: not in the tests)
+            QTimer.singleShot(0, self.media.attach)
+        self._init_autostart()
         self.output_panel.set_requested(controller.settings.exclusive, controller.settings.allow_resampling)
         self.output_panel.set_devices(controller.devices or controller.engine.devices(), controller.settings.device)
         self.eq_panel.set_presets(controller.presets.names(), controller.preset.name if controller.preset else None)
@@ -283,6 +297,41 @@ class MainWindow(QMainWindow):
         self.go("home")
         QTimer.singleShot(0, controller.restore_tidal)
         self._ready = True
+
+    # ------------------------------------------------------------- start with Windows
+    def _init_autostart(self) -> None:
+        from tidalapo import autostart
+
+        self.autostart_switch.setChecked(autostart.is_enabled())
+        self.autostart_switch.toggled.connect(self._set_autostart)
+        self._autostart_note()
+
+    def _set_autostart(self, on: bool) -> None:
+        from tidalapo import autostart
+
+        try:
+            autostart.set_enabled(on)
+        except OSError as exc:
+            self.autostart_switch.blockSignals(True)
+            self.autostart_switch.setChecked(autostart.is_enabled())
+            self.autostart_switch.blockSignals(False)
+            self._show_toast(f"Could not change the start-up setting: {exc}")
+        self._autostart_note()
+
+    def _autostart_note(self) -> None:
+        from tidalapo import autostart
+
+        on = autostart.is_enabled()
+        if on and autostart.disabled_by_windows():
+            text = ("Windows has it turned off in Task Manager > Startup apps: switch TidalAPO on there too.")
+        elif on:
+            text = ("TidalAPO opens in the taskbar when you sign in (no window pops up). With 'Apply to all of "
+                    "Windows' on, the EQ doesn't need TidalAPO running anyway: Equalizer APO applies it from the "
+                    "moment Windows starts.") if sys.platform == "win32" else "TidalAPO opens in the Dock at login."
+        else:
+            text = ""
+        self.autostart_note.setText(text)
+        self.autostart_note.setVisible(bool(text))
 
     def _unless_typing(self, fn: Callable[[], Any], in_text: Callable[[QLineEdit], Any]) -> Callable[[], None]:
         """Run *fn*, except while a text box has focus: there the key keeps its usual meaning (*in_text*)."""
@@ -756,6 +805,12 @@ class MainWindow(QMainWindow):
                                      + [sized_image(t.cover, 160) for t in nxt if t.cover]
                                      + [sized_image(nxt[0].cover, 640) if nxt and nxt[0].cover else None])
         self.player.set_track(cur, self.c.is_favorite(cur), q.context)
+        if cur is not None:                            # Windows' media pop-up / macOS Now Playing
+            self.media.set_track(cur.title, cur.artist, cur.album,
+                                 sized_image(cur.cover, 640) if cur.cover else None, cur.duration)
+        else:
+            self.media.set_track("", "")
+            self.media.set_state("closed")
         self.now_page.set_track(cur)
         self.refresh_playing()
         self.player.refresh_glass(30)                  # (the playing row may sit under the bar)
@@ -888,6 +943,10 @@ class MainWindow(QMainWindow):
         if st is None:
             return
         self.taskbar.set_playing(st.loaded and not st.paused)
+        if self.c.queue.current() is None:
+            self.media.set_state("closed")
+        else:
+            self.media.set_state("playing" if self.c.is_playing() else "paused")
         self.output_panel.update_status(st)
         self.eq_panel.update_status(st)
         self.player.update_status(st, self.c.resume_point())
@@ -1100,6 +1159,7 @@ class MainWindow(QMainWindow):
             self.c.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self.c.shutdown()
         self.taskbar.close()
+        self.media.close()
         super().closeEvent(event)
         if self._relaunch:                      # zoom changed: start again at the new size
             from PySide6.QtCore import QProcess
@@ -1109,18 +1169,46 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- zoom
     def zoom(self, step: int) -> None:
-        """Ctrl + / Ctrl - (step +1/-1) or Ctrl 0 (step 0: back to 100 %). Applied after a short pause, by
-        reopening the app at the new size (Qt scales everything only when it starts)."""
+        """Ctrl + / Ctrl - (step +1/-1) or Ctrl 0 (step 0: back to 100 %). Applied right away, in this window
+        (see live_zoom.py); where Qt doesn't allow that, by reopening the app at the new size."""
+        import math
+
         from tidalapo.settings import UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP
 
+        from . import live_zoom
+
         target = 1.0 if step == 0 else self._zoom_target + step * UI_SCALE_STEP
-        self._zoom_target = round(min(UI_SCALE_MAX, max(UI_SCALE_MIN, target)), 2)
+        target = round(min(UI_SCALE_MAX, max(UI_SCALE_MIN, target)), 2)
+        if live_zoom.available():
+            # never so large that the window (at its minimum size) no longer fits its screen
+            scr = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+            cap = live_zoom.largest_fitting((self.minimumWidth(), self.minimumHeight()),
+                                            (scr.width(), scr.height()), live_zoom.current())
+            capped = target > cap + 1e-6
+            if capped:                                   # (the 5 % step below the limit; zooming in never shrinks)
+                target = max(UI_SCALE_MIN, math.floor(cap * 20) / 20, min(target, self._zoom_running))
+            self._zoom_target = target
+            self._zoom_live.start()
+            self._show_toast(f"Zoom {round(target * 100)} %" + (" - the largest that fits this screen"
+                                                                 if capped else ""))
+            return
+        self._zoom_target = target
         if abs(self._zoom_target - self._zoom_running) < 0.001:
             self._zoom_timer.stop()
             self._show_toast(f"Zoom {round(self._zoom_target * 100)} %")
             return
         self._show_toast(f"Zoom {round(self._zoom_target * 100)} % - reopening at this size...")
         self._zoom_timer.start()
+
+    def _apply_live_zoom(self) -> None:
+        from . import live_zoom
+
+        if live_zoom.apply(self._zoom_target):
+            self._zoom_running = self._zoom_target
+            self.c.settings.ui_scale = self._zoom_target    # (next start opens at this size too)
+            if self.toast.isVisible():
+                self._place_toast()
+            self.player.refresh_glass()
 
     def _apply_zoom(self) -> None:
         from tidalapo.app import relaunch_argv
