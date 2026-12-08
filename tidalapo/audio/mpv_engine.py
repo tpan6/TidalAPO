@@ -17,6 +17,9 @@ Key behaviours (all verified against mpv's source and with libmpv tests):
   ``Accepted as ... (exclusive)``.
 * The EQ is an ``af`` lavfi graph (native, 64-bit float). libavfilter recomputes
   the coefficients whenever mpv reconfigures the graph for a new rate.
+* No dropouts: mpv reads up to a minute ahead (``STREAM_CACHE``) and, in exclusive
+  mode, gives the device a 50 ms buffer instead of Windows' 10 ms default
+  (``EXCLUSIVE_BUFFER_US``; a device that refuses it is reopened with the default).
 * All mpv commands run on one worker thread; the UI thread never blocks.
 """
 
@@ -57,6 +60,17 @@ GUARD_TIMEOUT_S = 30.0
 EXCLUSIVE_EVIDENCE_GRACE_S = 1.0
 TICK_S = 0.1
 PEAK_POLL_S = 0.25
+#: Read up to a minute ahead of playback. TIDAL's hi-res streams reach mpv as a local .mpd playlist whose chunks
+#: are downloaded as they play: for a local file ``cache=auto`` leaves the cache off and mpv read only ~1 s ahead,
+#: so any chunk that took longer than that to arrive was a dropout (a click).
+STREAM_CACHE = {"cache": "yes", "cache_secs": 60, "demuxer_max_bytes": "64MiB", "demuxer_max_back_bytes": "16MiB"}
+#: The device buffer in WASAPI exclusive mode, in microseconds. Windows' default (10 ms for a USB DAC) gives mpv's
+#: audio thread ~10 ms to refill it, and any driver that holds the CPU longer is a click; 50 ms rides that out
+#: (pause and seek react 40 ms later). A device that refuses it gets Windows' default instead.
+EXCLUSIVE_BUFFER_US = 50_000
+#: Device-open errors that have nothing to do with the buffer size (no point retrying with the default buffer).
+_NOT_BUFFER_ERRORS = ("AUDCLNT_E_DEVICE_IN_USE", "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED", "AUDCLNT_E_DEVICE_INVALIDATED",
+                      "0x8889000a", "0x8889000e", "0x88890004")
 STATUS_MIN_INTERVAL_S = 0.2
 _STOP = object()
 
@@ -122,6 +136,9 @@ class MpvEngine(PlaybackEngine):
         self._dirty = False
         self._closed = False
         self._cmds: queue.Queue[Any] = queue.Queue()
+        self._big_buffer_ok = False      # this libmpv has wasapi-exclusive-buffer
+        self._big_buffer = False         # EXCLUSIVE_BUFFER_US in use (False: Windows' default device buffer)
+        self._buffer_retry = False       # the device refused it: reopen this track with the default buffer
         self._player = self._create_player(settings, volume)
         # Read once synchronously: makes device presence known before the first load
         # (mpv also enables hotplug notification on the first read of this property).
@@ -151,12 +168,18 @@ class MpvEngine(PlaybackEngine):
             load_scripts=False,
             input_default_bindings=False,
             audio_fallback_to_null=False,  # never silently switch to a null/other output
-            cache="auto",
             network_timeout=30,
             pause=True,
+            **STREAM_CACHE,
         )
         opts.update(self._extra)
         player = create_player(self._mpv, log_handler=self._on_log, loglevel="v", **opts)
+        if s.ao == "wasapi" and "wasapi_exclusive_buffer" not in self._extra:
+            try:
+                player["wasapi-exclusive-buffer"] = str(EXCLUSIVE_BUFFER_US)
+                self._big_buffer_ok = self._big_buffer = True
+            except Exception:                # (an older libmpv without the option: Windows' default)
+                log.debug("wasapi-exclusive-buffer not supported by this libmpv", exc_info=True)
         for name in ("audio-params", "audio-out-params", "current-ao", "pause", "duration", "volume"):
             player.observe_property(name, self._on_property)
         player.observe_property("time-pos", self._on_time_pos)
@@ -253,6 +276,9 @@ class MpvEngine(PlaybackEngine):
             p["gapless-audio"] = settings.gapless
             if settings.device != self._settings.device:
                 p["audio-device"] = settings.device
+                if self._big_buffer_ok and not self._big_buffer:      # (another device may well accept it)
+                    p["wasapi-exclusive-buffer"] = str(EXCLUSIVE_BUFFER_US)
+                    self._big_buffer = True
             with self._lock:
                 self._settings = settings
                 self._status = replace(self._status, requested=settings,
@@ -351,6 +377,7 @@ class MpvEngine(PlaybackEngine):
             self._output_seen_at = None
             self._negotiation = None
             self._awaiting_start = True
+            self._buffer_retry = False
             excl = ExclusiveState.REQUESTED if self._settings.exclusive else ExclusiveState.NOT_REQUESTED
             dev_state, dev_error = DeviceState.OK, None
             if self._device_presence() is False:
@@ -596,6 +623,10 @@ class MpvEngine(PlaybackEngine):
         with self._lock:
             if self._awaiting_start or (self._entry_id is not None and entry != self._entry_id):
                 return  # the previous file being replaced
+            if self._buffer_retry and str(data.get("reason") or "") == "error":
+                self._buffer_retry = False
+                self.reload(self._autoplay)      # (queued after the buffer change: opens with the default one)
+                return
             reason = str(data.get("reason") or "")
             raw_err = data.get("file_error")
             error = None
@@ -618,21 +649,41 @@ class MpvEngine(PlaybackEngine):
         except Exception:
             log.debug("end listener failed", exc_info=True)
 
+    def _device_refused_buffer(self, text: str) -> None:
+        """The device didn't open with EXCLUSIVE_BUFFER_US: use Windows' default buffer and reopen the track."""
+        log.warning("The audio device refused a %d ms buffer (%s); using its default buffer instead",
+                    EXCLUSIVE_BUFFER_US // 1000, text.split(":", 1)[-1].strip())
+        with self._lock:
+            self._big_buffer = False
+            self._buffer_retry = True
+
+        def use_default() -> None:
+            try:
+                self._player["wasapi-exclusive-buffer"] = "default"
+            except Exception:
+                log.debug("could not reset wasapi-exclusive-buffer", exc_info=True)
+        self._submit(use_default)
+
     def _on_log(self, level: str, prefix: str, text: str) -> None:
         if self._closed:
             return
         text = text.rstrip("\n")
+        if (prefix == "ao/wasapi" and self._big_buffer and text.startswith("Error initializing device")
+                and not any(code in text for code in _NOT_BUFFER_ERRORS)):
+            self._device_refused_buffer(text)
+        elif prefix == "ao/wasapi" and text.startswith("Buffer frame count"):
+            self._buffer_retry = False           # (the device opened after all)
         if prefix == "ao/wasapi":
             neg = parse_wasapi_accepted(text)
             if neg is not None:
                 with self._lock:
                     self._negotiation = neg
                     self._negotiation_trace.append(text)
-            elif "(exclusive) ->" in text or "Trying" in text:
+            elif "(exclusive) ->" in text or "Trying" in text or text.startswith("Buffer frame count"):
                 with self._lock:
                     self._negotiation_trace.append(text)
         if level in ("fatal", "error", "warn"):
-            cls = classify_log(prefix, text)
+            cls = None if self._buffer_retry else classify_log(prefix, text)   # (retrying: not an error yet)
             if cls is not None:
                 state, message = cls
                 with self._lock:

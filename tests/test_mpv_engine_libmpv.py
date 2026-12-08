@@ -210,6 +210,76 @@ def test_output_open_failure_is_reported_not_skipped(tones):
         eng.shutdown()
 
 
+def test_streams_are_read_well_ahead_and_exclusive_mode_gets_a_large_buffer():
+    """Against dropouts: a minute of read-ahead for every source (a TIDAL .mpd is a local file, so the default
+    cache=auto read only ~1 s ahead), and on Windows a 50 ms device buffer in exclusive mode (default 10 ms)."""
+    import sys
+
+    from tidalapo.audio.mpv_engine import EXCLUSIVE_BUFFER_US
+
+    rec = Recorder()
+    eng = make_engine(rec)
+    try:
+        p = eng._player
+        assert p["cache"] is True and p["cache-secs"] == 60
+        assert p["demuxer-max-bytes"] == 64 * 2**20
+        assert not eng._big_buffer                       # (not WASAPI)
+    finally:
+        eng.shutdown()
+    if sys.platform == "win32":
+        eng = make_engine(rec, ao="wasapi", device="wasapi/{00000000-0000-0000-0000-00000000dead}")
+        try:
+            assert eng._big_buffer and eng._player["wasapi-exclusive-buffer"] == EXCLUSIVE_BUFFER_US
+        finally:
+            eng.shutdown()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="mpv's WASAPI options (Windows builds)")
+def test_a_device_refusing_the_large_buffer_reopens_the_track_with_the_default(tones):
+    """The device can't be opened with a 50 ms buffer: the track is reopened with Windows' default, silently."""
+    rec = Recorder()
+    eng = make_engine(rec)
+    try:
+        eng._player["wasapi-exclusive-buffer"] = "50000"      # (as on a WASAPI output; this one is null)
+        eng._big_buffer_ok = eng._big_buffer = True
+        eng.load(PlaybackItem(str(tones[48000]), "buffer"))
+        rec.wait(lambda s: s.rate is RateVerdict.MATCHED and not s.paused)
+        reloads = []
+        real_reload = eng.reload
+        eng.reload = lambda autoplay=True: (reloads.append(autoplay), real_reload(autoplay))
+
+        # not about the buffer: no retry
+        eng._on_log("error", "ao/wasapi", "Error initializing device: AUDCLNT_E_DEVICE_IN_USE (0x8889000a)\n")
+        assert eng._big_buffer and not eng._buffer_retry
+        # an error mpv's own retry got past: once the device is open, errors are reported normally again
+        eng._on_log("error", "ao/wasapi", "Error initializing device: E_FAIL (0x80004005)\n")
+        assert eng._buffer_retry
+        eng._on_log("v", "ao/wasapi", "Buffer frame count: 480 (10000 us)\n")
+        assert not eng._buffer_retry
+        eng._player["wasapi-exclusive-buffer"] = "50000"
+        eng._big_buffer = True
+
+        eng._on_log("error", "ao/wasapi", "Error initializing device: AUDCLNT_E_BUFFER_SIZE_ERROR (0x88890016)\n")
+        eng._on_log("error", "cplayer", "Could not open/initialize audio device -> no sound.\n")
+        eng._on_end_file({"event": "end-file", "reason": "error", "playlist_entry_id": eng._entry_id,
+                          "file_error": "audio output initialization failed"})
+        assert reloads == [True]
+        st = rec.wait(lambda s: s.loaded and s.rate is RateVerdict.MATCHED and not s.paused)
+        assert st.error is None and st.device_state is DeviceState.OK
+        assert not [e for e in rec.ended if e[0] == "error"]    # (the queue never heard of it)
+        assert eng._player["wasapi-exclusive-buffer"] == "default" and not eng._big_buffer
+        assert not eng._buffer_retry
+
+        # another device may accept it again
+        eng.apply_output_settings(OutputSettings(ao="null", device="null/other"))
+        deadline = time.monotonic() + 5
+        while not eng._big_buffer and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert eng._player["wasapi-exclusive-buffer"] == 50000
+    finally:
+        eng.shutdown()
+
+
 def test_missing_file_reports_error(tmp_path):
     rec = Recorder()
     eng = make_engine(rec)
