@@ -72,6 +72,7 @@ from tidalapo.eq.device_eq import (
 from tidalapo.eq.model import EqModelError
 
 from . import theme
+from .level_meter import LevelMeter
 from .widgets import FlowLayout, label
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -506,8 +507,13 @@ class _PreampRow(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(10)
+        lay = QHBoxLayout()
+        outer.addLayout(lay)
+        self.meter = LevelMeter()                       # the level now and the song's peak, under the headroom
+        outer.addWidget(self.meter)
         lay.addWidget(label("Preamp", "muted"))
         self.spin = QDoubleSpinBox()
         self.spin.setRange(-30.0, 12.0)
@@ -998,6 +1004,8 @@ class EqualizerView(QWidget):
             self.editors[mode].update_headroom(self._rate)
 
     def _status(self, st) -> None:
+        for mode in ("parametric", "graphic10", "graphic31"):
+            self.editors[mode].preamp.meter.update_status(st)
         rate = st.eq_processing_rate or st.source.samplerate
         if rate and rate != self._rate:
             self._rate = rate

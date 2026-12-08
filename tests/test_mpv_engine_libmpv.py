@@ -280,6 +280,28 @@ def test_a_device_refusing_the_large_buffer_reopens_the_track_with_the_default(t
         eng.shutdown()
 
 
+def test_live_level_follows_the_music_and_stops_when_paused(tones):
+    """The EQ page's meter: the live post-EQ level (in step with what is heard) next to the song's peak."""
+    rec = Recorder()
+    eng = make_engine(rec)
+    try:
+        eng.set_eq(PK6, True)
+        eng.load(PlaybackItem(str(tones[48000]), "level"))
+        # -20 dBFS tone at the PK centre, +6 dB -> -14 dBFS, now and as the song's peak
+        st = rec.wait(lambda s: s.level_dbfs is not None and s.post_eq_peak_dbfs is not None
+                      and s.true_peak_dbfs is not None and not s.paused)
+        assert abs(st.level_dbfs - (-14.0)) < 0.1 and abs(st.post_eq_peak_dbfs - (-14.0)) < 0.1
+        assert abs(st.true_peak_dbfs - (-14.0)) < 0.2        # (a 1 kHz sine: hardly anything between samples)
+        eng.pause()
+        st = rec.wait(lambda s: s.paused and s.level_dbfs is None)
+        assert st.post_eq_peak_dbfs is not None and st.true_peak_dbfs is not None   # (the song's peaks stay)
+        eng.set_eq(PK6, False)                              # no EQ: nothing measured
+        st = rec.wait(lambda s: not s.eq_enabled)
+        assert st.level_dbfs is None and st.post_eq_peak_dbfs is None and st.true_peak_dbfs is None
+    finally:
+        eng.shutdown()
+
+
 def test_missing_file_reports_error(tmp_path):
     rec = Recorder()
     eng = make_engine(rec)

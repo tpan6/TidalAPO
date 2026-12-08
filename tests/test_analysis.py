@@ -37,3 +37,10 @@ def test_mpv_af_string_shape():
     assert "bass=" not in af and "treble=" not in af
     assert build_mpv_af(None) == ""
     assert "_" not in EQ_LABEL
+    # the live level and the song's true peak: a second filter with its own label after the EQ
+    from tidalapo.eq.lavfi import LEVEL_LABEL
+
+    assert af.endswith(f",@{LEVEL_LABEL}:lavfi=[astats=metadata=1:reset=1:measure_perchannel=none"
+                       ":measure_overall=Peak_level,ebur128=peak=true:metadata=1]")
+    assert "_" not in LEVEL_LABEL and LEVEL_LABEL != EQ_LABEL
+    assert LEVEL_LABEL not in build_mpv_af(p, peak_monitor=False) and "astats" not in build_mpv_af(p, peak_monitor=False)

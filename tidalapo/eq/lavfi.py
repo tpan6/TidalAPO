@@ -42,6 +42,8 @@ from .model import BiquadFilter, EqPreset, FilterKind, WidthType
 
 #: mpv filter label used for the EQ (no underscores: python-mpv maps '_' to '-').
 EQ_LABEL = "tidalapoeq"
+#: A second, separately labelled filter after the EQ: the live level (see level_monitor_lavfi).
+LEVEL_LABEL = "tidalapolevel"
 
 _FILTER_NAME = {
     FilterKind.PEAKING: "equalizer",
@@ -101,6 +103,22 @@ def peak_monitor_lavfi() -> str:
     return "astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level"
 
 
+def level_monitor_lavfi() -> str:
+    """The live level and the song's true peak, as frame metadata.
+
+    * astats starting over on every frame: each frame carries its own peak (``lavfi.astats.Overall.Peak_level``,
+      dBFS), i.e. the live level;
+    * ebur128 with true-peak detection: the highest peak since the song started, including the peaks between
+      samples that a DAC's reconstruction filter produces (``lavfi.r128.true_peak``, linear) - what decides
+      whether the DAC clips.
+
+    mpv exposes them as ``af-metadata/<LEVEL_LABEL>`` (its own label, so the per-frame peak doesn't overwrite
+    the song's sample peak of the EQ graph's astats, which uses the same key). Neither changes the audio.
+    """
+    return ("astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,"
+            "ebur128=peak=true:metadata=1")
+
+
 def build_graph(preset: EqPreset, *, peak_monitor: bool = True) -> str:
     """The libavfilter graph string (comma separated chain)."""
     stages: list[str] = []
@@ -121,7 +139,10 @@ def build_mpv_af(preset: EqPreset | None, *, peak_monitor: bool = True, label: s
     graph = build_graph(preset, peak_monitor=peak_monitor)
     if any(ch in graph for ch in "[]"):
         raise ValueError("graph contains characters that cannot be quoted for mpv")
-    return f"@{label}:lavfi=[{graph}]"
+    af = f"@{label}:lavfi=[{graph}]"
+    if peak_monitor:
+        af += f",@{LEVEL_LABEL}:lavfi=[{level_monitor_lavfi()}]"
+    return af
 
 
 def build_ffmpeg_af(preset: EqPreset) -> str:

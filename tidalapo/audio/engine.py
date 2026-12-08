@@ -149,6 +149,10 @@ class EngineStatus:
     #: The EQ runs before any output conversion, i.e. at the decoded rate.
     eq_processing_rate: int | None = None
     post_eq_peak_dbfs: float | None = None
+    #: The live post-EQ peak (dBFS, before volume), in step with what is heard; None when not playing.
+    level_dbfs: float | None = None
+    #: The song's highest post-EQ true peak (dBTP, before volume): incl. the peaks between samples.
+    true_peak_dbfs: float | None = None
     loaded: bool = False
     paused: bool = True
     position: float | None = None

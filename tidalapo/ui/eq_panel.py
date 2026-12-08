@@ -24,6 +24,7 @@ from tidalapo.audio.engine import EngineStatus
 from tidalapo.eq import EqPreset, WidthType, analyse
 from tidalapo.eq.model import GAIN_KINDS
 
+from .level_meter import LevelMeter
 from .widgets import FlowLayout
 
 _OK = "color: #3fb950;"
@@ -74,6 +75,7 @@ class EqPanel(QGroupBox):
         self.headroom.setWordWrap(True)
         self.peak = QLabel("Post-EQ peak: -")
         self.peak.setWordWrap(True)
+        self.meter = LevelMeter()
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["On", "Type", "Fc (Hz)", "Gain (dB)", "Width", "Notes"])
@@ -101,6 +103,7 @@ class EqPanel(QGroupBox):
         lay.addLayout(row2)
         lay.addWidget(self.headroom)
         lay.addWidget(self.peak)
+        lay.addWidget(self.meter)
         lay.addWidget(self.table, 1)
         note = QLabel("Supported: Preamp, PK/PEQ/Modal, LS/LSC/HS/HSC (incl. 6/12 dB and x dB slopes), LP/HP/BP/NO/AP. "
                       "GraphicEQ, Convolution, Include, Copy/Channel routing, Delay, If/Eval are rejected at import - "
@@ -143,6 +146,7 @@ class EqPanel(QGroupBox):
         self._refresh_headroom()
 
     def update_status(self, st: EngineStatus) -> None:
+        self.meter.update_status(st)
         rate = st.eq_processing_rate or st.source.samplerate
         self._volume = st.volume
         if rate and rate != self._rate:
@@ -150,9 +154,16 @@ class EqPanel(QGroupBox):
             self._refresh_headroom()
         if st.eq_enabled and st.post_eq_peak_dbfs is not None and math.isfinite(st.post_eq_peak_dbfs):
             vol_db = 60.0 * math.log10(st.volume / 100.0) if st.volume > 0 else -math.inf
-            at_out = st.post_eq_peak_dbfs + vol_db
-            text = (f"Post-EQ peak this track: {st.post_eq_peak_dbfs:+.2f} dBFS (before volume); "
-                    f"at output with volume {st.volume:.0f}%: {at_out:+.2f} dBFS")
+            tp = st.true_peak_dbfs
+            if tp is not None and math.isfinite(tp):     # (the DAC also has to make the peaks between samples)
+                worst, unit = max(tp, st.post_eq_peak_dbfs), "dBTP"
+                text = (f"Post-EQ peak this track: {st.post_eq_peak_dbfs:+.2f} dBFS, true peak {tp:+.2f} dBTP "
+                        f"(before volume); at output with volume {st.volume:.0f}%: {worst + vol_db:+.2f} {unit}")
+            else:
+                worst, unit = st.post_eq_peak_dbfs, "dBFS"
+                text = (f"Post-EQ peak this track: {st.post_eq_peak_dbfs:+.2f} dBFS (before volume); "
+                        f"at output with volume {st.volume:.0f}%: {worst + vol_db:+.2f} {unit}")
+            at_out = worst + vol_db
             if at_out > 0.0:
                 self.peak.setText(text + "  -> CLIPPING")
                 self.peak.setStyleSheet(_BAD)

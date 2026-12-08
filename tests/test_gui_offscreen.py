@@ -1418,3 +1418,60 @@ def test_window_tells_the_media_controls_what_plays(app, tmp_path):
     finally:
         w.close()
         pump(app, 0.3)
+
+
+def test_eq_page_level_meter_shows_the_level_now_and_the_songs_peak(app, tmp_path):
+    """Next to the headroom line: the live level after the EQ and the song's peak, as they reach the DAC."""
+    from dataclasses import replace
+
+    from tidalapo.audio.engine import EngineStatus
+    from tidalapo.ui import theme
+    from tidalapo.ui.level_meter import LevelMeter
+
+    base = replace(EngineStatus(OutputSettings()), loaded=True, paused=False, eq_enabled=True, volume=100.0)
+    m = LevelMeter()
+    m.update_status(replace(base, eq_enabled=False))
+    assert m.now.text().startswith("EQ off") and m.bar.level is None and m.bar.peak is None
+    assert not m.verdict.isVisibleTo(m)
+    m.update_status(replace(base, loaded=False))
+    assert m.now.text() == "Not playing"
+    m.update_status(replace(base, level_dbfs=-14.0, post_eq_peak_dbfs=-5.12))
+    assert (m.now.text(), m.max.text(), m.verdict.text()) == ("Now -14.0 dB", "Max -5.1 dB", "OK")
+    assert m.bar.level == -14.0 and m.bar.peak == pytest.approx(-5.12)
+    # the song's true peak (between samples too) is what the DAC has to handle
+    m.update_status(replace(base, level_dbfs=-14.0, post_eq_peak_dbfs=-1.2, true_peak_dbfs=-0.6))
+    assert (m.max.text(), m.verdict.text()) == ("Max -0.6 dB", "Close") and theme.WARN in m.verdict.styleSheet()
+    m.update_status(replace(base, level_dbfs=-14.0, post_eq_peak_dbfs=-0.11, true_peak_dbfs=0.42))
+    assert (m.max.text(), m.verdict.text()) == ("Max +0.4 dB", "Clips by 0.5 dB")
+    assert theme.BAD in m.verdict.styleSheet() and m.bar.peak == pytest.approx(0.42)
+    m.update_status(replace(base, level_dbfs=-40.0, post_eq_peak_dbfs=-5.12))
+    assert m.now.text() == "Now -40.0 dB" and m.bar.level > -15          # the bar falls back smoothly...
+    m.update_status(replace(base, level_dbfs=-2.0, post_eq_peak_dbfs=-2.0))
+    assert m.bar.level == -2.0                                            # ...and rises at once
+    assert theme.TEXT in m.max.styleSheet() and m.verdict.text() == "OK"
+    m.update_status(replace(base, level_dbfs=-0.3, post_eq_peak_dbfs=-0.3))
+    assert theme.WARN in m.max.styleSheet() and m.verdict.text() == "Close"    # within 1 dB of full scale
+    m.update_status(replace(base, level_dbfs=0.4, post_eq_peak_dbfs=0.4))
+    assert m.max.text() == "Max +0.4 dB" and theme.BAD in m.max.styleSheet()   # clipping
+    # what the DAC gets: the volume (cubic in mpv: 50 % = -18.1 dB) comes after the EQ
+    m.update_status(replace(base, volume=50.0, level_dbfs=-14.0, post_eq_peak_dbfs=-5.12))
+    assert (m.now.text(), m.max.text()) == ("Now -32.1 dB", "Max -23.2 dB")
+    m.update_status(replace(base, paused=True, level_dbfs=None, post_eq_peak_dbfs=-5.12))
+    assert (m.now.text(), m.max.text()) == ("Now --", "Max -5.1 dB") and m.bar.level is None
+    m.update_status(replace(base, level_dbfs=float("-inf"), post_eq_peak_dbfs=-5.12))
+    assert m.now.text() == "Now silent"
+    m.close()
+
+    # in the window: under the headroom line of every EQ mode, fed by the playback status
+    w, c, _ = make_window(app, tmp_path, {})
+    try:
+        st = replace(base, level_dbfs=-12.0, post_eq_peak_dbfs=-3.0)
+        c.statusChanged.emit(st)                 # (direct: checked before the idle engine reports again)
+        meters = [w.eq_panel.meter] + [w.eq_view.editors[m].preamp.meter
+                                       for m in ("parametric", "graphic10", "graphic31")]
+        assert all(x.now.text() == "Now -12.0 dB" and x.max.text() == "Max -3.0 dB" for x in meters)
+        lay = w.eq_panel.layout()
+        assert lay.indexOf(w.eq_panel.meter) == lay.indexOf(w.eq_panel.peak) + 1
+    finally:
+        w.close()
+        pump(app, 0.3)

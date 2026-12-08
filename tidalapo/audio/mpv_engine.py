@@ -34,7 +34,7 @@ import time
 from dataclasses import replace
 from typing import Any, Callable
 
-from tidalapo.eq.lavfi import EQ_LABEL, build_mpv_af
+from tidalapo.eq.lavfi import EQ_LABEL, LEVEL_LABEL, build_mpv_af
 from tidalapo.eq.model import EqPreset
 from tidalapo.logsafe import redact
 
@@ -58,8 +58,11 @@ mpv_log = logging.getLogger("tidalapo.mpv")
 
 GUARD_TIMEOUT_S = 30.0
 EXCLUSIVE_EVIDENCE_GRACE_S = 1.0
-TICK_S = 0.1
+TICK_S = 0.05
 PEAK_POLL_S = 0.25
+#: The filters run this far ahead of what is heard (mpv's ~0.2 s output buffer + the device's): the live level
+#: is reported this much later, so the meter moves with the music.
+LEVEL_LEAD_S = 0.25
 #: Read up to a minute ahead of playback. TIDAL's hi-res streams reach mpv as a local .mpd playlist whose chunks
 #: are downloaded as they play: for a local file ``cache=auto`` leaves the cache off and mpv read only ~1 s ahead,
 #: so any chunk that took longer than that to arrive was a dropout (a click).
@@ -80,6 +83,17 @@ _END_ERRORS = {
     "loading failed": "The file or stream could not be opened.",
     "no audio or video data played": "No audio could be decoded from this file/stream.",
 }
+
+
+def _true_peak_from_metadata(md: Any) -> float | None:
+    """ebur128's ``lavfi.r128.true_peak`` (linear, the song's highest) in dBTP."""
+    if not isinstance(md, dict) or md.get("lavfi.r128.true_peak") is None:
+        return None
+    try:
+        v = float(md["lavfi.r128.true_peak"])
+    except (TypeError, ValueError):
+        return None
+    return 20.0 * math.log10(v) if v > 0 else -math.inf
 
 
 def _peak_from_metadata(md: Any) -> float | None:
@@ -133,6 +147,7 @@ class MpvEngine(PlaybackEngine):
         self._seen_selected = False
         self._last_emit = 0.0
         self._last_peak_poll = 0.0
+        self._levels: collections.deque[tuple[float, float]] = collections.deque(maxlen=60)  # (when, dBFS)
         self._dirty = False
         self._closed = False
         self._cmds: queue.Queue[Any] = queue.Queue()
@@ -229,7 +244,8 @@ class MpvEngine(PlaybackEngine):
                 item, self._item = self._item, None
                 self._status = replace(self._status, loaded=False, paused=True, position=None, duration=None,
                                        source=AudioFormat(), output=AudioFormat(), rate=RateVerdict.PENDING,
-                                       needs_reload=False, post_eq_peak_dbfs=None)
+                                       needs_reload=False, post_eq_peak_dbfs=None, level_dbfs=None,
+                                       true_peak_dbfs=None)
             self._player.command("stop")
             if item and item.cleanup:
                 self._retired.append(item.cleanup)
@@ -255,6 +271,7 @@ class MpvEngine(PlaybackEngine):
             except Exception as exc:  # invalid graph etc.
                 self._set_error(f"Could not apply the EQ: {redact(exc)}")
                 return
+            self._levels.clear()
             with self._lock:
                 self._eq_preset, self._eq_enabled = preset, bool(af)
                 self._status = replace(
@@ -262,7 +279,7 @@ class MpvEngine(PlaybackEngine):
                     eq_enabled=bool(af),
                     eq_name=preset.name if preset else None,
                     eq_processing_rate=self._status.source.samplerate if af else None,
-                    post_eq_peak_dbfs=None,
+                    post_eq_peak_dbfs=None, level_dbfs=None, true_peak_dbfs=None,
                 )
             self._mark_dirty(force=True)
         self._submit(run)
@@ -363,8 +380,49 @@ class MpvEngine(PlaybackEngine):
                 with self._lock:
                     self._status = replace(self._status, post_eq_peak_dbfs=peak)
                 self._dirty = True
+        if self._eq_enabled and self._status.loaded:
+            self._poll_level(now)
+        elif self._levels or self._status.level_dbfs is not None or self._status.true_peak_dbfs is not None:
+            self._clear_level()
+            if self._status.true_peak_dbfs is not None:
+                with self._lock:
+                    self._status = replace(self._status, true_peak_dbfs=None)
+                self._dirty = True
         if self._dirty:
             self._mark_dirty()
+
+    def _poll_level(self, now: float) -> None:
+        """The song's true peak, and the live level: the loudest frame measured one status period before
+        LEVEL_LEAD_S ago."""
+        try:
+            md = getattr(self._player, f"af-metadata/{LEVEL_LABEL}")
+        except Exception:
+            md = None
+        true_peak = _true_peak_from_metadata(md)
+        if true_peak is not None and true_peak != self._status.true_peak_dbfs:
+            with self._lock:
+                self._status = replace(self._status, true_peak_dbfs=true_peak)
+            self._dirty = True
+        if self._status.paused:
+            self._clear_level()
+            return
+        level = _peak_from_metadata(md)
+        if level is not None:
+            self._levels.append((now, level))
+        heard = now - LEVEL_LEAD_S
+        window = [v for t, v in self._levels if heard - STATUS_MIN_INTERVAL_S < t <= heard]
+        value = max(window) if window else None
+        if value != self._status.level_dbfs:
+            with self._lock:
+                self._status = replace(self._status, level_dbfs=value)
+            self._dirty = True
+
+    def _clear_level(self) -> None:
+        self._levels.clear()
+        if self._status.level_dbfs is not None:
+            with self._lock:
+                self._status = replace(self._status, level_dbfs=None)
+            self._dirty = True
 
     def _do_load(self, item: PlaybackItem, start: float, autoplay: bool) -> None:
         with self._lock:
@@ -386,7 +444,8 @@ class MpvEngine(PlaybackEngine):
                 self._status,
                 source=AudioFormat(), output=AudioFormat(), stream_info=item.stream_info,
                 current_ao=None, exclusive=excl, negotiation=None, rate=RateVerdict.PENDING,
-                device_state=dev_state, post_eq_peak_dbfs=None, eq_processing_rate=None,
+                device_state=dev_state, post_eq_peak_dbfs=None, level_dbfs=None, true_peak_dbfs=None,
+                eq_processing_rate=None,
                 loaded=True, paused=True, position=start or 0.0, duration=None,
                 title=item.title, error=dev_error, needs_reload=False,
             )
@@ -639,7 +698,8 @@ class MpvEngine(PlaybackEngine):
             self._guard_pending = False
             self._status = replace(st, loaded=False, paused=True, error=error or st.error,
                                    rate=st.rate if st.rate is RateVerdict.BLOCKED else RateVerdict.PENDING,
-                                   eq_processing_rate=None, post_eq_peak_dbfs=None,
+                                   eq_processing_rate=None, post_eq_peak_dbfs=None, level_dbfs=None,
+                                   true_peak_dbfs=None,
                                    needs_reload=False if reason == "eof" else st.needs_reload,
                                    exclusive=ExclusiveState.FAILED if reason == "error" and st.current_ao is None
                                    and self._settings.exclusive else st.exclusive)
