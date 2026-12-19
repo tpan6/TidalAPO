@@ -45,7 +45,7 @@ def test_mpv_af_string_shape():
     assert af.endswith(f",@{LEVEL_LABEL}:lavfi=graph=%{len(tap)}%{tap}")
     assert tap.startswith("asetnsamples=n=1024:p=0,asplit=2[m][x]") and tap.endswith("ebur128=peak=true:metadata=1")
     assert f"asplit={len(SPECTRUM_BANDS)}[b0]" in tap and len(SPECTRUM_BANDS) == 61 and 1000.0 in SPECTRUM_BANDS
-    assert tap.count("bandpass=") == 2 * len(SPECTRUM_BANDS) and "pan=stereo|c0=c0|c1=c1" in tap
+    assert tap.count("bandpass=") == 2 * len(SPECTRUM_BANDS) and "channelmap=map=0|1:channel_layout=stereo" in tap and "c0" not in tap
     assert "_" not in LEVEL_LABEL and LEVEL_LABEL != EQ_LABEL
     assert LEVEL_LABEL not in build_mpv_af(p, peak_monitor=False) and "astats" not in build_mpv_af(p, peak_monitor=False)
     # no EQ: just the tap; a matching gain alone; a gain joining the EQ's preamp (one gain stage)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from pathlib import Path
 from concurrent.futures import Future
@@ -1294,11 +1295,9 @@ def test_cover_tilt_follows_the_cursor_at_once(app):
                      Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
     cov.mouseMoveEvent(ev)
     assert cov._ry < -2.0                    # leaning already, before any timer tick
-    pump(app, 0.6)
-    assert cov._ry == cov._ty and not cov._tick.isActive()   # caught up, then idle until the cursor moves
+    assert pump(app, 3, lambda: cov._ry == cov._ty and not cov._tick.isActive())   # caught up, then idle
     cov.leaveEvent(QEvent(QEvent.Type.Leave))
-    pump(app, 1.0)
-    assert cov._rx == cov._ry == 0.0 and not cov._tick.isActive()
+    assert pump(app, 3, lambda: cov._rx == cov._ry == 0.0 and not cov._tick.isActive())   # (a slow CI Mac: <1 s)
     cov.close()
 
 
@@ -1379,6 +1378,7 @@ def test_deleted_cards_stop_listening_for_artwork(app):
         sys.excepthook = old_hook
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="Equalizer APO is Windows software (switched off on a Mac)")
 def test_eq_for_all_of_windows_through_equalizer_apo(app, tmp_path, monkeypatch):
     from tidalapo.eq import system_eq
 

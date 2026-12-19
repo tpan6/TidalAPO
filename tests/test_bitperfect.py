@@ -124,3 +124,13 @@ def test_resampling_when_unavoidable_is_sox_clean(tmp_path):
     a, b = (xs * cc - xc * sc) / det, (xc * ss - xs * sc) / det
     err = math.sqrt(sum((xi - a * si - b * ci) ** 2 for xi, si, ci in zip(x, s, c)) / len(x))
     assert 20 * math.log10(err / math.sqrt((a * a + b * b) / 2)) < -130
+
+
+def test_a_resampler_that_fails_is_never_used(monkeypatch):
+    """The SoX check must see the tone play through: on macOS the output rate looked right while Homebrew's FFmpeg
+    had no SoX - and with it switched on, even 16 -> 32-bit conversion failed (nothing played)."""
+    from tidalapo.audio import mpv_engine
+
+    monkeypatch.setattr(mpv_engine, "_SOXR", None)
+    monkeypatch.setattr(mpv_engine, "RESAMPLER", "resampler=nosuchengine")
+    assert mpv_engine.soxr_available(import_mpv()) is False

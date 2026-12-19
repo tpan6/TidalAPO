@@ -117,22 +117,23 @@ def level_monitor_lavfi() -> str:
     The music is cut into METER_BLOCK-sample blocks and split: the music itself, and a mono copy that goes
     through one band-pass pair (1/6 octave, 4th order) per spectrum band. They are merged as extra channels so
     that one astats, starting over on every block, measures every band: channel 3 + i is the RMS level of
-    SPECTRUM_BANDS[i]. The extra channels are then dropped again (pan keeps channels 1-2 exactly), a second
+    SPECTRUM_BANDS[i]. The extra channels are then dropped again (channelmap copies channels 1-2), a second
     astats takes the music's peaks (the live level), and ebur128 adds the song's true peak
     (``lavfi.r128.true_peak``, linear) - what decides whether the DAC clips.
     tests/test_bitperfect.py proves the music comes out bit-identical.
 
-    mpv exposes it all as ``af-metadata/<LEVEL_LABEL>``.
+    mpv exposes it all as ``af-metadata/<LEVEL_LABEL>``. Channels are named (FL, FR, FC) and picked by number in
+    channelmap - pan's "c0" numbering is refused by some FFmpeg builds (Homebrew's, on macOS: nothing played).
     """
     n = len(SPECTRUM_BANDS)
     width = _fmt(SPECTRUM_WIDTH_OCT)
     bands = "".join(f"[b{i}]bandpass=f={_fmt(f)}:width_type=o:width={width},"
                     f"bandpass=f={_fmt(f)}:width_type=o:width={width}[s{i}];" for i, f in enumerate(SPECTRUM_BANDS))
-    return (f"asetnsamples=n={METER_BLOCK}:p=0,asplit=2[m][x];[x]pan=mono|c0=0.5*c0+0.5*c1,asplit={n}"
+    return (f"asetnsamples=n={METER_BLOCK}:p=0,asplit=2[m][x];[x]pan=mono|FC=0.5*FL+0.5*FR,asplit={n}"
             + "".join(f"[b{i}]" for i in range(n)) + ";" + bands
             + "[m]" + "".join(f"[s{i}]" for i in range(n)) + f"amerge=inputs={n + 1},"
             + "astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,"
-            + "pan=stereo|c0=c0|c1=c1,"
+            + "channelmap=map=0|1:channel_layout=stereo,"
             + "astats=metadata=1:reset=1:measure_perchannel=Peak_level:measure_overall=none,"
             + "ebur128=peak=true:metadata=1")
 

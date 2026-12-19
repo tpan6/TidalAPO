@@ -76,28 +76,45 @@ EXCLUSIVE_BUFFER_US = 50_000
 #: Used only where this libmpv's FFmpeg has SoX (soxr_available: a missing engine would stop playback).
 RESAMPLER = "resampler=soxr,precision=28"
 _SOXR: bool | None = None
+_SOXR_LOCK = threading.Lock()
 
 
 def soxr_available(mpv_module: Any) -> bool:
-    """Does this libmpv resample with SoX? Checked once: a short tone resampled 44.1 -> 48 kHz must play."""
+    """Does this libmpv resample with SoX? Checked once: a short tone resampled 44.1 -> 48 kHz must play to its
+    end with no resampler error. (The output rate alone isn't enough: macOS reported 48 kHz even though Homebrew's
+    FFmpeg has no SoX and every conversion then failed.)"""
     global _SOXR
-    if _SOXR is None:
-        rates: list[int] = []
-        try:
-            p = create_player(mpv_module, ao="null", ao_null_untimed=True, audio_samplerate=48000,
-                              audio_swresample_o=RESAMPLER, video=False, idle=True, load_scripts=False)
-            p.observe_property("audio-out-params",
-                               lambda _n, v: rates.append(v.get("samplerate")) if isinstance(v, dict) else None)
-            p.play("av://lavfi:sine=frequency=1000:sample_rate=44100:duration=0.3")
-            t0 = time.monotonic()
-            while time.monotonic() - t0 < 5 and 48000 not in rates:
-                time.sleep(0.02)
-            p.terminate()
-        except Exception:
-            log.debug("SoX resampler check failed", exc_info=True)
-        _SOXR = 48000 in rates
-        log.debug("SoX resampler %s", "available" if _SOXR else "unavailable: FFmpeg's default resampler")
-    return _SOXR
+    with _SOXR_LOCK:
+        if _SOXR is None:
+            ended, errors, reasons = threading.Event(), [], []
+
+            def on_log(level: str, prefix: str, text: str) -> None:
+                if level in ("fatal", "error"):
+                    errors.append(f"{prefix}: {text.strip()}")
+
+            def on_event(event: Any) -> None:
+                try:
+                    data = event.as_dict(decoder=mpv_module.lazy_decoder)
+                except Exception:
+                    return
+                if data.get("event") == "end-file":
+                    reasons.append(str(data.get("reason") or ""))
+                    ended.set()
+
+            try:
+                p = create_player(mpv_module, ao="null", ao_null_untimed=True, audio_samplerate=48000,
+                                  audio_swresample_o=RESAMPLER, video=False, idle=True, load_scripts=False,
+                                  log_handler=on_log, loglevel="error")
+                p.register_event_callback(on_event)
+                p.play("av://lavfi:sine=frequency=1000:sample_rate=44100:duration=0.3")
+                ended.wait(10)
+                p.terminate()
+            except Exception:
+                log.debug("SoX resampler check failed", exc_info=True)
+            _SOXR = reasons == ["eof"] and not errors
+            log.debug("SoX resampler %s", "available" if _SOXR else
+                      f"unavailable (FFmpeg's default resampler): {reasons} {errors[:2]}")
+        return _SOXR
 
 
 #: Device-open errors that have nothing to do with the buffer size (no point retrying with the default buffer).
