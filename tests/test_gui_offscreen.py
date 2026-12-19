@@ -277,7 +277,7 @@ def test_library_navigation_queue_and_favorites(app, tmp_path):
         prov.state = AuthState.LOGGED_IN
         c.load_library()
         assert pump(app, 3, lambda: w.sidebar.model.rowCount() == 2)          # folder + playlist
-        assert c.favorite_ids == {"0"}
+        assert pump(app, 3, lambda: c.favorite_ids == {"0"})                 # (its own request: may come later)
 
         w.open(w.sidebar.model.items[0])                                      # the folder
         folder = w.current_page()
