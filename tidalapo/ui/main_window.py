@@ -277,8 +277,8 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(QByteArray.fromBase64(controller.settings.window_geometry.encode()))
 
         self._connect()
-        QTimer.singleShot(1500, lambda: self.taskbar.added or self.taskbar.add_buttons())
-        if QApplication.platformName() != "offscreen":      # (needs a real window: not in the tests)
+        if QApplication.platformName() != "offscreen":      # (they need a real window: not in the tests)
+            QTimer.singleShot(1500, lambda: self.taskbar.added or self.taskbar.add_buttons())
             QTimer.singleShot(0, self.media.attach)
         self._init_autostart()
         self.output_panel.set_requested(controller.settings.exclusive, controller.settings.allow_resampling)

@@ -281,13 +281,17 @@ class MediaControls(QObject):
         return True
 
 
+_WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+
+
 class _ButtonHandler:
     """A COM object implementing TypedEventHandler<SystemMediaTransportControls, ...ButtonPressedEventArgs>:
     Windows calls Invoke (on a thread-pool thread) when a media key or a pop-up button is pressed."""
 
-    _QI = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p, POINTER(c_void_p))
-    _REF = ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)
-    _INVOKE = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p, c_void_p)
+    # (WINFUNCTYPE is Windows-only: elsewhere the module must still import - this class is only used on Windows)
+    _QI = _WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p, POINTER(c_void_p))
+    _REF = _WINFUNCTYPE(ctypes.c_ulong, c_void_p)
+    _INVOKE = _WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p, c_void_p)
 
     def __init__(self, on_button: Callable[[str], None]) -> None:
         from tidalapo.winshell import make_guid

@@ -42,7 +42,8 @@ jobs:
       - run: python packaging/fetch_libmpv.py
       # -p no:faulthandler: on Windows, faulthandler dumps all threads on *handled* first-chance
       # SEH exceptions (e.g. from drivers/LuaJIT), and those dumps are not thread-safe.
-      - run: python -m pytest -q -p no:faulthandler
+      # -v: each test is named before it runs, so a test that crashes the process is the last one listed.
+      - run: python -m pytest -v -p no:faulthandler
         env:
           QT_QPA_PLATFORM: offscreen
           TIDALAPO_REQUIRE_LIBMPV: "1"
@@ -60,7 +61,7 @@ jobs:
   macos-arm64-build:
     # Apple Silicon: real libmpv from Homebrew (bundled into the app), PyInstaller .app,
     # frozen self-test. Runners have no DAC - exclusive (hog mode) output stays a manual test.
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
