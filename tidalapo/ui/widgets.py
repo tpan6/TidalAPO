@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -141,10 +143,13 @@ class TextCache:
 
     LIMIT = 10000              # entries; then it starts over (a few MB at most)
     NO_ELIDE = -1
+    #: Draw the laid-out text (QStaticText). On macOS and Linux (CoreText / FreeType) it puts glyphs a little apart
+    #: from where drawText does (tests/test_drawing.py, in CI), so there only the shaping and eliding are cached.
+    STATIC = sys.platform == "win32"
 
     def __init__(self) -> None:
         self._metrics: dict[str, QFontMetrics] = {}
-        self._texts: dict[tuple, tuple[QStaticText, str, int, float]] = {}
+        self._texts: dict[tuple, tuple[QStaticText | None, str, int, float]] = {}
         self._fonts: dict[tuple, QFont] = {}
 
     def metrics(self, font: QFont) -> QFontMetrics:
@@ -161,7 +166,7 @@ class TextCache:
             f = self._fonts[key] = make()
         return f
 
-    def get(self, font: QFont, text: str, width: int) -> tuple[QStaticText, str, int, float]:
+    def get(self, font: QFont, text: str, width: int) -> tuple[QStaticText | None, str, int, float]:
         """(laid out, the text as shown - elided to *width* px unless NO_ELIDE, its advance, its line height -
         taller than the font's when a fallback font draws part of it, e.g. Japanese in a Latin font)."""
         key = (font.key(), text, width)
@@ -170,10 +175,13 @@ class TextCache:
             fm = self.metrics(font)
             shown = text or "" if width == self.NO_ELIDE else fm.elidedText(text or "", Qt.TextElideMode.ElideRight,
                                                                              max(0, width))
-            st = QStaticText(shown)
-            st.setTextFormat(Qt.TextFormat.PlainText)
-            st.prepare(QTransform(), font)
-            hit = (st, shown, fm.horizontalAdvance(shown), st.size().height() if shown else fm.height())
+            st = None
+            if self.STATIC:
+                st = QStaticText(shown)
+                st.setTextFormat(Qt.TextFormat.PlainText)
+                st.prepare(QTransform(), font)
+            hit = (st, shown, fm.horizontalAdvance(shown), st.size().height() if st is not None and shown
+                   else fm.height())
             if len(self._texts) >= self.LIMIT:
                 self._texts.clear()
             self._texts[key] = hit
@@ -185,7 +193,7 @@ class TextCache:
         default). Returns (the text as shown, its advance)."""
         st, shown, adv, height = self.get(font, text, rect.width() if width is None else width)
         p.setFont(font)
-        if height > rect.height() or align & Qt.AlignmentFlag.AlignHCenter or font.underline():
+        if st is None or height > rect.height() or align & Qt.AlignmentFlag.AlignHCenter or font.underline():
             # (drawText clips a line taller than its box, centres by the exact text width and places an
             # underline a little differently: let it - the hovered link is the only underlined text)
             p.drawText(rect, int(align | Qt.AlignmentFlag.AlignVCenter), shown)

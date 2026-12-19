@@ -8,6 +8,7 @@ python-mpv (``mpv`` on PyPI) loads ``mpv-2.dll`` / ``libmpv-2.dll`` from
 
 from __future__ import annotations
 
+import locale
 import os
 import sys
 import threading
@@ -145,6 +146,10 @@ def create_player(mpv_module: Any, **options: Any) -> Any:
     merged = {k.replace("-", "_"): v for k, v in BUILTIN_SCRIPTS_OFF.items()}
     merged.update(options)
     with _CREATE_LOCK:
+        # libmpv only starts with the "C" number format (else mpv_create returns nothing and python-mpv crashes on
+        # it). python-mpv sets that when imported, but Qt's QApplication switches to the system's locale on macOS
+        # and Linux (Qt formats numbers with QLocale, so "C" here changes nothing on screen).
+        locale.setlocale(locale.LC_NUMERIC, "C")
         original = mpv_module._mpv_set_option_string
 
         def tolerant(handle, name, value):

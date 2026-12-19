@@ -69,14 +69,9 @@ def test_eq_off_volume_100_is_bit_perfect(tmp_path, bits, rate):
                     extra_options={"ao_pcm_file": str(raw), "ao_pcm_waveheader": False,
                                    "audio_format": "s32"})                # (what the K11 takes)
     try:
-        import time
-
         from tidalapo.audio.mpv_engine import soxr_available
 
-        deadline = time.monotonic() + 10                       # (with SoX switched on: it must not touch this)
-        while soxr_available(import_mpv()) and eng._player["audio-swresample-o"] == {} \
-                and time.monotonic() < deadline:
-            time.sleep(0.05)
+        soxr_available(import_mpv())                          # (with SoX switched on: it must not touch this)
         eng.load(PlaybackItem(str(src), "noise"))
         assert listener.done.wait(30), "playback did not finish"
         st = eng.status()
@@ -94,7 +89,6 @@ def test_resampling_when_unavoidable_is_sox_clean(tmp_path):
     (shared mode; a DAC refusing a rate) TidalAPO uses SoX at very high quality where libmpv has it: a 15 kHz tone
     taken from 44.1 to 48 kHz keeps its error ~140 dB below it (FFmpeg's default resampler: ~100 dB)."""
     import math
-    import time
 
     from tidalapo.audio.mpv_engine import RESAMPLER, soxr_available
 
@@ -113,14 +107,10 @@ def test_resampling_when_unavoidable_is_sox_clean(tmp_path):
                     extra_options={"ao_pcm_file": str(raw), "ao_pcm_waveheader": False, "audio_format": "float",
                                    "audio_samplerate": 48000})
     try:
-        deadline = time.monotonic() + 10
-        soxr = {"resampler": "soxr", "precision": "28"}
-        while eng._player["audio-swresample-o"] != soxr and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert eng._player["audio-swresample-o"] == soxr
-        assert RESAMPLER == "resampler=soxr,precision=28"
-        eng.load(PlaybackItem(str(src), "tone"))
+        eng.load(PlaybackItem(str(src), "tone"))                # (SoX goes on as a song opens, never mid-song)
         assert listener.done.wait(30), "playback did not finish"
+        assert eng._player["audio-swresample-o"] == {"resampler": "soxr", "precision": "28"}
+        assert RESAMPLER == "resampler=soxr,precision=28"
     finally:
         eng.shutdown()
     data = raw.read_bytes()

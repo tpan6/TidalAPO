@@ -190,3 +190,35 @@ def test_players_opening_manifests_side_by_side_dont_crash(tmp_path):
                        timeout=180)
     assert r.returncode == 0, f"crashed (exit {r.returncode:#x}): {r.stderr[-500:]}"
     assert "opened 400" in r.stdout
+
+
+def test_players_start_whatever_number_format_the_system_uses(tmp_path):
+    """libmpv refuses to start unless the number format (LC_NUMERIC) is "C", and Qt's QApplication switches to the
+    system's on macOS and Linux - which crashed the Mac app's player. create_player sets "C" first."""
+    code = textwrap.dedent('''
+        import locale, sys
+        sys.path.insert(0, sys.argv[1])
+        from tidalapo.audio.mpv_loader import create_player, import_mpv
+        mpv = import_mpv()
+        for name in ("German_Germany.1252", "de_DE.UTF-8", "fr_FR.UTF-8", "en_US.UTF-8", "C.UTF-8"):
+            try:
+                locale.setlocale(locale.LC_NUMERIC, name)
+                break
+            except locale.Error:
+                continue
+        else:
+            print("SKIP no other number format here")
+            sys.exit(0)
+        p = create_player(mpv, ao="null", video=False, idle=True, load_scripts=False)
+        print("OK" if p.handle else "NO HANDLE", name)
+        p.terminate()
+    ''')
+    try:
+        mpv_loader.import_mpv()
+    except Exception as exc:
+        pytest.skip(f"libmpv unavailable: {exc}")
+    root = str(__import__("pathlib").Path(__file__).resolve().parents[1])
+    r = subprocess.run([sys.executable, "-c", code, root], capture_output=True, text=True, timeout=60)
+    if r.stdout.startswith("SKIP"):
+        pytest.skip(r.stdout.strip())
+    assert r.returncode == 0 and r.stdout.startswith("OK"), (r.returncode, r.stdout, r.stderr[-800:])

@@ -206,8 +206,9 @@ class MpvEngine(PlaybackEngine):
         self._buffer_retry = False       # the device refused it: reopen this track with the default buffer
         self._player = self._create_player(settings, volume)
         self._opener = StreamOpener(self._mpv, self._player)
-        if "audio_swresample_o" not in self._extra:
-            threading.Thread(target=self._use_soxr, name="tidalapo-soxr", daemon=True).start()
+        self._soxr = "audio_swresample_o" in self._extra   # (True: settled - set by the caller, or applied)
+        if not self._soxr:                       # (checked in the background; used from the next song opened)
+            threading.Thread(target=soxr_available, args=(self._mpv,), name="tidalapo-soxr", daemon=True).start()
         # Read once synchronously: makes device presence known before the first load
         # (mpv also enables hotplug notification on the first read of this property).
         try:
@@ -344,12 +345,6 @@ class MpvEngine(PlaybackEngine):
                 )
             self._mark_dirty(force=True)
         self._submit(run)
-
-    def _use_soxr(self) -> None:
-        if soxr_available(self._mpv) and not self._closed:
-            def run() -> None:
-                self._player["audio-swresample-o"] = RESAMPLER       # (the next time mpv resamples)
-            self._submit(run)
 
     def spectrum(self) -> tuple[float, ...] | None:
         """What's heard right now per SPECTRUM_BANDS (dBFS RMS), or None (not playing). Cheap: read it every
@@ -531,6 +526,10 @@ class MpvEngine(PlaybackEngine):
             if old is not None and old is not item and old.cleanup:
                 self._retired.append(old.cleanup)
         self._player.pause = True  # status.paused already set above
+        if not self._soxr and _SOXR is not None:    # (between songs: setting it mid-song would reset the audio)
+            self._soxr = True
+            if _SOXR:
+                self._player["audio-swresample-o"] = RESAMPLER
         self._opener.load(item.url, "replace")
         self._mark_dirty(force=True)
 
@@ -616,7 +615,10 @@ class MpvEngine(PlaybackEngine):
             with self._lock:
                 self._status = replace(self._status, duration=float(duration))
         if self._pending_seek is not None:
-            p.command("seek", f"{self._pending_seek:.3f}", "absolute+exact")
+            try:
+                p.command("seek", f"{self._pending_seek:.3f}", "absolute+exact")
+            except Exception:                # (mpv refused it just then: play from the start, never stay stuck)
+                log.debug("could not go back to %.1f s after reopening", self._pending_seek, exc_info=True)
             self._pending_seek = None
         if autoplay:
             self._set_paused(False)
