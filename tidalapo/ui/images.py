@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict, deque
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRectF, Qt, QUrl, Signal
@@ -16,6 +17,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkDiskCache, QNetworkReply, QNetworkRequest
 
 from . import icons, theme
+from .icons import screen_dpr
 
 log = logging.getLogger(__name__)
 
@@ -30,10 +32,11 @@ def image_base(url: str) -> str:
     return _SIZE_SUFFIX.sub("", url)
 
 
-def rounded(img: QImage | QPixmap, size: int, radius: float, dpr: float = 2.0) -> QPixmap:
+def rounded(img: QImage | QPixmap, size: int, radius: float, dpr: float | None = None) -> QPixmap:
     """Scale-to-fill (center crop) into a size x size pixmap with rounded corners
-    (radius >= size/2 gives a circle)."""
-    px = int(size * dpr)
+    (radius >= size/2 gives a circle), at *dpr* (default: the window's - drawn without resampling)."""
+    dpr = dpr or screen_dpr()
+    px = round(size * dpr)
     src = img if isinstance(img, QImage) else img.toImage()
     scaled = src.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
     x, y = (scaled.width() - px) // 2, (scaled.height() - px) // 2
@@ -50,8 +53,14 @@ def rounded(img: QImage | QPixmap, size: int, radius: float, dpr: float = 2.0) -
     return out
 
 
-def placeholder(size: int, kind: str = "note", radius: float = 6, dpr: float = 2.0) -> QPixmap:
-    px = int(size * dpr)
+def placeholder(size: int, kind: str = "note", radius: float = 6, dpr: float | None = None) -> QPixmap:
+    """The stand-in for a missing picture (made once per size and kind, not on every repaint)."""
+    return _placeholder(size, kind, radius, dpr or screen_dpr())
+
+
+@lru_cache(maxsize=256)
+def _placeholder(size: int, kind: str, radius: float, dpr: float) -> QPixmap:
+    px = round(size * dpr)
     out = QPixmap(px, px)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
@@ -93,7 +102,7 @@ class ImageLoader(QObject):
         """The image as a rounded pixmap, or None while it is loading (``loaded`` fires later)."""
         if not url:
             return None
-        key = (url, size, radius)
+        key = (url, size, radius, screen_dpr())    # (after a zoom change: made again at the new ratio)
         pm = self._pixmaps.get(key)
         if pm is not None:
             self._pixmaps.move_to_end(key)

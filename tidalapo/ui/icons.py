@@ -129,10 +129,30 @@ def svg_markup(name: str, color: str = "#ffffff", stroke: float = 1.8) -> str:
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>'
 
 
+def screen_dpr() -> float:
+    """The pixel ratio the window draws at: the screen's, times the zoom (Ctrl + / -).
+
+    Pictures made at exactly this ratio are copied to the screen as they are; at any other (they used to be
+    made at 2x) they are resampled on every repaint - for a scroll frame's covers at 110 % zoom, ~8x the work.
+    """
+    from PySide6.QtGui import QGuiApplication
+
+    app = QGuiApplication.instance()
+    # (each screen's own ratio, not app.devicePixelRatio(): that one keeps its startup value after a live zoom)
+    dpr = max((s.devicePixelRatio() for s in app.screens()), default=0.0) if app is not None else 0.0
+    return round(dpr, 3) if dpr > 0 else 1.0
+
+
+def pixmap(name: str, color: str = "#ffffff", size: int = 20, stroke: float = 1.8,
+           dpr: float | None = None) -> QPixmap:
+    """The icon as a pixmap at *dpr* (default: the window's, see screen_dpr)."""
+    return _pixmap(name, color, size, stroke, dpr or screen_dpr())
+
+
 @lru_cache(maxsize=512)
-def pixmap(name: str, color: str = "#ffffff", size: int = 20, stroke: float = 1.8, dpr: float = 2.0) -> QPixmap:
+def _pixmap(name: str, color: str, size: int, stroke: float, dpr: float) -> QPixmap:
     renderer = QSvgRenderer(QByteArray(svg_markup(name, color, stroke).encode()))
-    pm = QPixmap(int(size * dpr), int(size * dpr))
+    pm = QPixmap(round(size * dpr), round(size * dpr))
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)

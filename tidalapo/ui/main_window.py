@@ -222,16 +222,16 @@ class MainWindow(QMainWindow):
         body.addWidget(self.queue_panel)
         root = QWidget()
         rl = QVBoxLayout(root)
-        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setContentsMargins(0, 0, 0, theme.PLAYER_H)
         rl.setSpacing(0)
         rl.addWidget(body_w, 1)
         self._root_layout = rl
         self.setCentralWidget(root)
-        # The player bar floats over the bottom of the pages, as frosted glass showing the page behind it
-        # (pages leave room at their end so their last rows scroll clear of it).
+        # The player bar sits under the pages as frosted glass, showing the page going on below it (blurred).
+        # The pages stop at its top edge: nothing on top of them, so Qt can scroll them by moving what's on
+        # screen instead of redrawing them whole (see widgets.SolidPage).
         self.player.setParent(root)
         self.player.raise_()
-        self.queue_panel.set_bottom_room(theme.PLAYER_H)
         self.body = body_w
         # The song page's artwork colours fill the whole window in full-screen song mode (player bar included)
         self.now_backdrop = self.now_page.backdrop
@@ -671,8 +671,7 @@ class MainWindow(QMainWindow):
         self._immersive = on
         self.sidebar.setVisible(not on)
         self.topbar.setVisible(not on)
-        # the song page stops above the bar (the bar's controls sit on the artwork colours, not on lyrics)
-        self._root_layout.setContentsMargins(0, 0, 0, self.player.height() if on else 0)
+        # (every page stops above the bar; on the song page its controls sit on the artwork colours)
         if on:
             self.topbar.hide_suggestions()
             self.queue_panel.setVisible(False)

@@ -46,7 +46,7 @@ from .widgets import (
     animate_scroll,
     fmt_total,
     label,
-    leave_room,
+    SolidPage,
     quality_label,
     smooth,
     tool_button,
@@ -58,7 +58,7 @@ if TYPE_CHECKING:  # pragma: no cover
 MARGINS = (32, 20, 32, 16)
 #: Bottom margin of a scrolling page: the player bar floats over the page's end, so the last row can be
 #: scrolled clear of it.
-END_ROOM = MARGINS[3] + theme.PLAYER_H
+END_ROOM = MARGINS[3]          # (pages stop at the player bar: just the margin)
 LYRIC_DIM = "#73ffffff"     # translucent white (ARGB): reads well on any artwork colour
 
 
@@ -317,14 +317,13 @@ class _ScrollPage(Page):
 
     def __init__(self, win: "MainWindow", backdrop: bool = False) -> None:
         super().__init__(win)
-        self.body = Backdrop() if backdrop else QWidget()
+        self.body = Backdrop() if backdrop else SolidPage()     # (both opaque: see SolidPage)
         self.lay = QVBoxLayout(self.body)
         self.lay.setContentsMargins(MARGINS[0], MARGINS[1], MARGINS[2], END_ROOM)
         self.lay.setSpacing(14)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.scroll = _scroll(self.body)
-        leave_room(self.scroll, theme.PLAYER_H)
         outer.addWidget(self.scroll)
 
 
@@ -473,6 +472,7 @@ class CardsPage(Page):
         lay.addWidget(self.filter)
         self.grid = self.cards(card=card, details=details)
         self.grid.set_bottom_room(END_ROOM)
+        self.grid.set_solid()
         lay.addWidget(self.grid, 1)
         self.filter.textChanged.connect(self.grid.set_filter)
 
@@ -1056,7 +1056,7 @@ class NowPlayingPage(Page):
 class _SettingsPage(Page):
     def __init__(self, win: "MainWindow", title: str, subtitle: str, content: QWidget) -> None:
         super().__init__(win)
-        body = QWidget()
+        body = SolidPage()
         lay = QVBoxLayout(body)
         lay.setContentsMargins(MARGINS[0], MARGINS[1], MARGINS[2], END_ROOM)
         lay.setSpacing(12)
@@ -1069,7 +1069,6 @@ class _SettingsPage(Page):
         outer.setContentsMargins(0, 0, 0, 0)
         sa = _scroll(body)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)   # narrow window: scroll, never clip
-        leave_room(sa, theme.PLAYER_H)
         outer.addWidget(sa)
         self._loaded = True
 
@@ -1097,9 +1096,27 @@ class OutputPage(_SettingsPage):
     key = "output"
 
     def __init__(self, win: "MainWindow") -> None:
+        from .loudness_box import LoudnessBox
+
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(14)
+        self.tabs = QTabBar()                       # Device | Loudness (like the Equalizer page's modes)
+        for text in ("Device", "Loudness"):
+            self.tabs.addTab(text)
+        self.tabs.setDrawBase(False)
+        self.tabs.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay.addWidget(self.tabs, 0, Qt.AlignmentFlag.AlignLeft)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(win.output_panel)
+        win.loudness_box = LoudnessBox(win.c)
+        self.stack.addWidget(win.loudness_box)
+        self.tabs.currentChanged.connect(self.stack.setCurrentIndex)
+        lay.addWidget(self.stack)
         super().__init__(win, "Output", "Choose your DAC. In WASAPI exclusive mode the DAC switches to each "
                          "track's sample rate; the status below shows what was requested and what WASAPI confirmed.",
-                         win.output_panel)
+                         box)
 
 
 class LocalFilesPage(_SettingsPage):

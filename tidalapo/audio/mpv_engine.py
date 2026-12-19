@@ -34,7 +34,7 @@ import time
 from dataclasses import replace
 from typing import Any, Callable
 
-from tidalapo.eq.lavfi import EQ_LABEL, LEVEL_LABEL, build_mpv_af
+from tidalapo.eq.lavfi import EQ_LABEL, LEVEL_LABEL, SPECTRUM_BANDS, build_chain
 from tidalapo.eq.model import EqPreset
 from tidalapo.logsafe import redact
 
@@ -50,7 +50,7 @@ from .engine import (
     PlaybackItem,
     RateVerdict,
 )
-from .mpv_loader import create_player, import_mpv
+from .mpv_loader import StreamOpener, create_player, import_mpv
 from .rate_guard import WasapiNegotiation, blocked_message, classify_log, evaluate_rate, parse_wasapi_accepted
 
 log = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ mpv_log = logging.getLogger("tidalapo.mpv")
 
 GUARD_TIMEOUT_S = 30.0
 EXCLUSIVE_EVIDENCE_GRACE_S = 1.0
-TICK_S = 0.05
+TICK_S = 1 / 60                 # (the spectrum display reads the meter tap about this often)
 PEAK_POLL_S = 0.25
 #: The filters run this far ahead of what is heard (mpv's ~0.2 s output buffer + the device's): the live level
 #: is reported this much later, so the meter moves with the music.
@@ -71,6 +71,35 @@ STREAM_CACHE = {"cache": "yes", "cache_secs": 60, "demuxer_max_bytes": "64MiB", 
 #: audio thread ~10 ms to refill it, and any driver that holds the CPU longer is a click; 50 ms rides that out
 #: (pause and seek react 40 ms later). A device that refuses it gets Windows' default instead.
 EXCLUSIVE_BUFFER_US = 50_000
+#: Resampling - only when it can't be avoided (shared mode; a DAC that refuses a track's rate): SoX at very high
+#: quality. Its error sits ~140 dB below the music (measured, 44.1 -> 48 kHz) instead of the default's ~100 dB.
+#: Used only where this libmpv's FFmpeg has SoX (soxr_available: a missing engine would stop playback).
+RESAMPLER = "resampler=soxr,precision=28"
+_SOXR: bool | None = None
+
+
+def soxr_available(mpv_module: Any) -> bool:
+    """Does this libmpv resample with SoX? Checked once: a short tone resampled 44.1 -> 48 kHz must play."""
+    global _SOXR
+    if _SOXR is None:
+        rates: list[int] = []
+        try:
+            p = create_player(mpv_module, ao="null", ao_null_untimed=True, audio_samplerate=48000,
+                              audio_swresample_o=RESAMPLER, video=False, idle=True, load_scripts=False)
+            p.observe_property("audio-out-params",
+                               lambda _n, v: rates.append(v.get("samplerate")) if isinstance(v, dict) else None)
+            p.play("av://lavfi:sine=frequency=1000:sample_rate=44100:duration=0.3")
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 5 and 48000 not in rates:
+                time.sleep(0.02)
+            p.terminate()
+        except Exception:
+            log.debug("SoX resampler check failed", exc_info=True)
+        _SOXR = 48000 in rates
+        log.debug("SoX resampler %s", "available" if _SOXR else "unavailable: FFmpeg's default resampler")
+    return _SOXR
+
+
 #: Device-open errors that have nothing to do with the buffer size (no point retrying with the default buffer).
 _NOT_BUFFER_ERRORS = ("AUDCLNT_E_DEVICE_IN_USE", "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED", "AUDCLNT_E_DEVICE_INVALIDATED",
                       "0x8889000a", "0x8889000e", "0x88890004")
@@ -94,6 +123,24 @@ def _true_peak_from_metadata(md: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return 20.0 * math.log10(v) if v > 0 else -math.inf
+
+
+def _db(raw: Any) -> float | None:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tap_levels(md: Any) -> tuple[float | None, tuple[float, ...] | None]:
+    """(the live level: the louder channel's peak, the spectrum: RMS per band) from the meter tap's metadata
+    (see lavfi.level_monitor_lavfi: channels 1-2 the music, 3 + i band i)."""
+    if not isinstance(md, dict):
+        return None, None
+    peaks = [p for p in (_db(md.get("lavfi.astats.1.Peak_level")), _db(md.get("lavfi.astats.2.Peak_level")))
+             if p is not None]
+    bands = tuple(_db(md.get(f"lavfi.astats.{i + 3}.RMS_level")) for i in range(len(SPECTRUM_BANDS)))
+    return (max(peaks) if peaks else None), (None if None in bands else bands)   # type: ignore[return-value]
 
 
 def _peak_from_metadata(md: Any) -> float | None:
@@ -147,7 +194,10 @@ class MpvEngine(PlaybackEngine):
         self._seen_selected = False
         self._last_emit = 0.0
         self._last_peak_poll = 0.0
-        self._levels: collections.deque[tuple[float, float]] = collections.deque(maxlen=60)  # (when, dBFS)
+        self._levels: collections.deque[tuple[float, float]] = collections.deque(maxlen=120)  # (when, dBFS)
+        self._bands: collections.deque[tuple[float, tuple[float, ...]]] = collections.deque(maxlen=120)
+        self._spectrum: tuple[float, ...] | None = None    # what's heard now, per SPECTRUM_BANDS (dBFS RMS)
+        self._has_eq_graph = False
         self._dirty = False
         self._closed = False
         self._cmds: queue.Queue[Any] = queue.Queue()
@@ -155,6 +205,9 @@ class MpvEngine(PlaybackEngine):
         self._big_buffer = False         # EXCLUSIVE_BUFFER_US in use (False: Windows' default device buffer)
         self._buffer_retry = False       # the device refused it: reopen this track with the default buffer
         self._player = self._create_player(settings, volume)
+        self._opener = StreamOpener(self._mpv, self._player)
+        if "audio_swresample_o" not in self._extra:
+            threading.Thread(target=self._use_soxr, name="tidalapo-soxr", daemon=True).start()
         # Read once synchronously: makes device presence known before the first load
         # (mpv also enables hotplug notification on the first read of this property).
         try:
@@ -185,6 +238,7 @@ class MpvEngine(PlaybackEngine):
             audio_fallback_to_null=False,  # never silently switch to a null/other output
             network_timeout=30,
             pause=True,
+            af=build_chain(None),        # the meter tap (level, spectrum): measures, changes no sample
             **STREAM_CACHE,
         )
         opts.update(self._extra)
@@ -263,26 +317,44 @@ class MpvEngine(PlaybackEngine):
         v = min(100.0, max(0.0, float(volume)))
         self._submit(lambda: setattr(self._player, "volume", v))
 
-    def set_eq(self, preset: EqPreset | None, enabled: bool) -> None:
+    def set_eq(self, preset: EqPreset | None, enabled: bool, gain_db: float = 0.0) -> None:
+        """The EQ (*preset* when *enabled*) and the loudness-matching *gain_db* (joins the EQ's preamp: one
+        gain stage). The meter tap is always there; it changes no sample."""
         def run() -> None:
-            af = build_mpv_af(preset) if (enabled and preset is not None) else ""
+            eq = preset if (enabled and preset is not None) else None
+            gain = round(float(gain_db), 2)
+            af = build_chain(eq, gain)
             try:
                 self._player.af = af
             except Exception as exc:  # invalid graph etc.
                 self._set_error(f"Could not apply the EQ: {redact(exc)}")
                 return
             self._levels.clear()
+            self._bands.clear()
+            self._spectrum = None
             with self._lock:
-                self._eq_preset, self._eq_enabled = preset, bool(af)
+                self._eq_preset, self._eq_enabled = preset, eq is not None
+                self._has_eq_graph = eq is not None or gain != 0.0
                 self._status = replace(
                     self._status,
-                    eq_enabled=bool(af),
+                    eq_enabled=eq is not None,
                     eq_name=preset.name if preset else None,
-                    eq_processing_rate=self._status.source.samplerate if af else None,
-                    post_eq_peak_dbfs=None, level_dbfs=None, true_peak_dbfs=None,
+                    eq_processing_rate=self._status.source.samplerate if eq is not None else None,
+                    post_eq_peak_dbfs=None, level_dbfs=None, true_peak_dbfs=None, match_gain_db=gain,
                 )
             self._mark_dirty(force=True)
         self._submit(run)
+
+    def _use_soxr(self) -> None:
+        if soxr_available(self._mpv) and not self._closed:
+            def run() -> None:
+                self._player["audio-swresample-o"] = RESAMPLER       # (the next time mpv resamples)
+            self._submit(run)
+
+    def spectrum(self) -> tuple[float, ...] | None:
+        """What's heard right now per SPECTRUM_BANDS (dBFS RMS), or None (not playing). Cheap: read it every
+        frame."""
+        return self._spectrum
 
     def apply_output_settings(self, settings: OutputSettings) -> None:
         """Store new *requested* settings. They apply when the output is next opened;
@@ -339,6 +411,7 @@ class MpvEngine(PlaybackEngine):
             self._player.terminate()
         except Exception:
             log.debug("mpv terminate failed", exc_info=True)
+        self._opener.release()
         if self._item and self._item.cleanup:
             self._retired.append(self._item.cleanup)
         self._run_retired()
@@ -370,7 +443,7 @@ class MpvEngine(PlaybackEngine):
         if self._guard_pending:
             self._check_guard()
         now = time.monotonic()
-        if self._eq_enabled and self._status.loaded and now - self._last_peak_poll >= PEAK_POLL_S:
+        if self._has_eq_graph and self._status.loaded and now - self._last_peak_poll >= PEAK_POLL_S:
             self._last_peak_poll = now
             try:
                 peak = _peak_from_metadata(getattr(self._player, f"af-metadata/{EQ_LABEL}"))
@@ -380,7 +453,7 @@ class MpvEngine(PlaybackEngine):
                 with self._lock:
                     self._status = replace(self._status, post_eq_peak_dbfs=peak)
                 self._dirty = True
-        if self._eq_enabled and self._status.loaded:
+        if self._status.loaded:
             self._poll_level(now)
         elif self._levels or self._status.level_dbfs is not None or self._status.true_peak_dbfs is not None:
             self._clear_level()
@@ -406,12 +479,16 @@ class MpvEngine(PlaybackEngine):
         if self._status.paused:
             self._clear_level()
             return
-        level = _peak_from_metadata(md)
+        level, bands = _tap_levels(md)
         if level is not None:
             self._levels.append((now, level))
+        if bands is not None:
+            self._bands.append((now, bands))
         heard = now - LEVEL_LEAD_S
         window = [v for t, v in self._levels if heard - STATUS_MIN_INTERVAL_S < t <= heard]
         value = max(window) if window else None
+        frames = [b for t, b in self._bands if t <= heard]
+        self._spectrum = frames[-1] if frames else None             # (the block heard right now)
         if value != self._status.level_dbfs:
             with self._lock:
                 self._status = replace(self._status, level_dbfs=value)
@@ -419,6 +496,8 @@ class MpvEngine(PlaybackEngine):
 
     def _clear_level(self) -> None:
         self._levels.clear()
+        self._bands.clear()
+        self._spectrum = None
         if self._status.level_dbfs is not None:
             with self._lock:
                 self._status = replace(self._status, level_dbfs=None)
@@ -452,7 +531,7 @@ class MpvEngine(PlaybackEngine):
             if old is not None and old is not item and old.cleanup:
                 self._retired.append(old.cleanup)
         self._player.pause = True  # status.paused already set above
-        self._player.command("loadfile", item.url, "replace")
+        self._opener.load(item.url, "replace")
         self._mark_dirty(force=True)
 
     def _device_presence(self) -> bool | None:
@@ -728,6 +807,8 @@ class MpvEngine(PlaybackEngine):
         if self._closed:
             return
         text = text.rstrip("\n")
+        if "Parsed_amerge" in text:               # (the meter tap's band channels have no layout: expected)
+            return
         if (prefix == "ao/wasapi" and self._big_buffer and text.startswith("Error initializing device")
                 and not any(code in text for code in _NOT_BUFFER_ERRORS)):
             self._device_refused_buffer(text)

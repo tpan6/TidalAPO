@@ -292,8 +292,16 @@ def test_live_level_follows_the_music_and_stops_when_paused(tones):
                       and s.true_peak_dbfs is not None and not s.paused)
         assert abs(st.level_dbfs - (-14.0)) < 0.1 and abs(st.post_eq_peak_dbfs - (-14.0)) < 0.1
         assert abs(st.true_peak_dbfs - (-14.0)) < 0.2        # (a 1 kHz sine: hardly anything between samples)
+        from tidalapo.eq.lavfi import SPECTRUM_BANDS
+
+        spectrum = eng.spectrum()                               # the 1 kHz band stands out
+        assert spectrum is not None and len(spectrum) == len(SPECTRUM_BANDS)
+        k = SPECTRUM_BANDS.index(1000)
+        assert spectrum.index(max(spectrum)) == k and abs(spectrum[k] - (-17.0)) < 1.0   # (RMS: 3 dB under peak)
+        assert spectrum[k] - max(spectrum[k - 3], spectrum[k + 3]) > 20
         eng.pause()
         st = rec.wait(lambda s: s.paused and s.level_dbfs is None)
+        assert eng.spectrum() is None
         assert st.post_eq_peak_dbfs is not None and st.true_peak_dbfs is not None   # (the song's peaks stay)
         eng.set_eq(PK6, False)                              # no EQ: nothing measured
         st = rec.wait(lambda s: not s.eq_enabled)

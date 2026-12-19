@@ -135,6 +135,14 @@ class RotatingTokenSession(tidalapi.Session):
         return True
 
 
+def _float_or_none(v: Any) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
 def has_content_protection(mpd_xml: str) -> bool:
     """True if a DASH manifest declares any ContentProtection (DRM/encryption)."""
     lowered = mpd_xml.lower()
@@ -1080,6 +1088,8 @@ class TidalUnofficialProvider(StreamingProvider):
             origin=PROVIDER,
             expected_duration=track.duration,
             delivery=delivery,
+            replay_gain=_float_or_none(getattr(stream, "track_replay_gain", None)),
+            peak_amplitude=_float_or_none(getattr(stream, "track_peak_amplitude", None)),
         )
         return PlaybackItem(url=url, title=track.display, stream_info=info, cleanup=cleanup)
 

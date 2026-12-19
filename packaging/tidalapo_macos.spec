@@ -45,7 +45,9 @@ HIDDEN = [
     "MediaPlayer",                  # media keys / Now Playing (imported when the window opens)
 ]
 EXCLUDES = ["tkinter", "numpy", "pytest", "IPython", "matplotlib"]
-DATAS = [(str(ROOT / "README.md"), "."), (str(ROOT / "LICENSE"), "."), (str(ROOT / "docs"), "docs")]
+# The docs' text files (the README's screenshots stay out of the app).
+DATAS = [(str(ROOT / "README.md"), "."), (str(ROOT / "LICENSE"), ".")] + [
+    (str(f), "docs") for f in sorted((ROOT / "docs").glob("*.md"))]
 ICNS = ROOT / "packaging" / "tidalapo.icns"
 
 

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
-
+import functools
 import time
+from typing import Any, Callable
 
 from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPixmap, QRegion
@@ -66,11 +66,15 @@ NAV = [
 
 
 def _folder_tile(size: int) -> QPixmap:
-    """TIDAL-style dark folder tile (sidebar)."""
+    """TIDAL-style dark folder tile (sidebar), at the window's own pixel ratio (drawn without resampling)."""
+    return _make_folder_tile(size, icons.screen_dpr())
+
+
+@functools.lru_cache(maxsize=16)
+def _make_folder_tile(size: int, dpr: float) -> QPixmap:
     from PySide6.QtCore import QRectF
 
-    dpr = 2.0
-    pm = QPixmap(int(size * dpr), int(size * dpr))
+    pm = QPixmap(round(size * dpr), round(size * dpr))
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -184,7 +188,7 @@ class Sidebar(QWidget):
         lay.addWidget(head_w)
         self._head = head_w
         self.model = CardModel()
-        self.list = RoomListView()              # runs on under the player bar
+        self.list = RoomListView()
         self.list.setModel(self.model)
         self.list.setItemDelegate(_SideDelegate(self.list))
         self.list.setMouseTracking(True)
@@ -199,7 +203,6 @@ class Sidebar(QWidget):
         self.empty.setContentsMargins(14, 6, 8, 6)
         lay.addWidget(self.empty)
         lay.addWidget(self.list, 1)
-        self.list.set_bottom_room(theme.PLAYER_H)
         images.get_loader().loaded.connect(lambda _u: self.list.viewport().update())
 
     def set_gold(self, gold: bool) -> None:
@@ -960,8 +963,10 @@ class PlayerBar(QWidget):
         self._glass_src = QRectF()               # the bar's part of it
         self._glass_dirty = True
         self._glass_at = 0.0                     # when it was last taken (time.monotonic)
+        self._glass_cost = 0.002                 # s it takes to take it (running average)
         self._glass_timer = QTimer(self)
         self._glass_timer.setSingleShot(True)
+        self._glass_timer.setTimerType(Qt.TimerType.PreciseTimer)   # (a coarse one waits ~16 ms on Windows)
         self._glass_timer.timeout.connect(self._grab_glass)
         self._gold: bool = False      # last accent decision (see _badge)
         self._seek_target: tuple[float, float] | None = None   # (seconds, when) of the last seek
@@ -1151,8 +1156,8 @@ class PlayerBar(QWidget):
     GLASS_SCALE = 4     # the page is blurred at a quarter size: cheap, and the blur hides the detail anyway
     GLASS_BLUR = 6.0    # blur radius at that size (~24 px on screen)
     GLASS_REACH = 28    # px of page above the bar that bleed into the glass, like real frosted glass
-    GLASS_GAP = 0.03    # s: at most ~30 glass updates a second while the page scrolls (drawing the page
-    #                     strip costs a few ms; under this much blur nobody sees the difference)
+    GLASS_SHARE = 0.4   # while the page scrolls, the glass follows it every frame of the screen - unless
+    #                     taking it (drawing the page strip, ~2 ms) would use more than this share of the time
 
     def set_behind(self, body: QWidget) -> None:
         """*body*: what the bar floats over. The glass shows it, blurred, and follows it as it scrolls and
@@ -1197,34 +1202,72 @@ class PlayerBar(QWidget):
             return
         self._glass_dirty = True
         since = time.monotonic() - self._glass_at
-        delay = max(delay, int((self.GLASS_GAP - since) * 1000) + 1) if since < self.GLASS_GAP else delay
+        gap = self.glass_gap()
+        delay = max(delay, int((gap - since) * 1000) + 1) if since < gap else delay
         t = self._glass_timer
         if t.isActive() and t.remainingTime() <= delay:
             return
         t.start(delay)
 
+    def glass_gap(self) -> float:
+        """The shortest time between two glass updates: a frame of the screen, or longer on a slow machine."""
+        from .frame_rate import frame_s
+
+        return max(frame_s(), self._glass_cost / self.GLASS_SHARE)
+
     def _grab_glass(self) -> None:
+        """The glass: what the page would show behind the bar, blurred.
+
+        The pages stop at the bar's top edge (so Qt can scroll them cheaply), so under the bar goes what a page
+        would show there - a scrolling page's content going on below what's visible - and above it, the strip
+        of page that bleeds into the glass's top edge. Where nothing goes on below (side bar, lists), the
+        strip just above the bar stands in for it."""
+        started = time.perf_counter()
         src = self._behind
         if src is None or self.immersive or not self.isVisible() or self.window().isMinimized():
             return                                     # (taken again when the bar is next painted)
-        w, h = self.width(), self.height()
-        top_left = self.geometry().topLeft() - src.geometry().topLeft()   # (both sit in the root widget;
-        #                                                                       self.pos is the time label)
-        area = QRect(top_left.x(), top_left.y() - self.GLASS_REACH, w, h + self.GLASS_REACH) & src.rect()
-        if area.isEmpty():
-            return
-        img = QImage(area.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        w, h, reach = self.width(), self.height(), self.GLASS_REACH
+        origin = self.geometry().topLeft() - src.geometry().topLeft()   # the bar in *src* (both sit in the root
+        top = origin.y()                                                 # widget; self.pos is the time label)
+        img = QImage(w, reach + h, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(QColor(theme.BG))
-        src.render(img, QPoint(0, 0), QRegion(area))
+        for band, y in ((QRect(origin.x(), top - reach, w, reach), 0),           # above the bar
+                        (QRect(origin.x(), top - h, w, h), reach)):              # stand-in for under it
+            part = band & src.rect()
+            if not part.isEmpty():
+                src.render(img, QPoint(part.x() - origin.x(), y + part.y() - band.y()), QRegion(part))
+        for area in self._going_on(src, top):                                    # pages: what comes next
+            vp, content = area.viewport(), area.widget()
+            left = vp.mapTo(src, QPoint(0, 0)).x()
+            x0, x1 = max(left, origin.x()), min(left + vp.width(), origin.x() + w)
+            if x1 <= x0:
+                continue
+            below = content.mapFrom(vp, QPoint(x0 - left, vp.height()))          # the content just below the view
+            band = QRect(below.x(), below.y() - reach, x1 - x0, reach + h)
+            col = QRect(x0 - origin.x(), 0, x1 - x0, reach + h)
+            p = QPainter(img)
+            p.fillRect(col, QColor(theme.BG))                                    # (past the page's end: nothing)
+            p.end()
+            part = band & content.rect()
+            if not part.isEmpty():
+                content.render(img, QPoint(col.x() + part.x() - band.x(), part.y() - band.y()), QRegion(part))
         s = self.GLASS_SCALE
-        small = img.scaled(max(1, area.width() // s), max(1, area.height() // s),
+        small = img.scaled(max(1, w // s), max(1, (reach + h) // s),
                            Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
         self._glass = QPixmap.fromImage(blur_image(small, self.GLASS_BLUR))
-        fx, fy = small.width() / area.width(), small.height() / area.height()
-        self._glass_src = QRectF((top_left.x() - area.x()) * fx, (top_left.y() - area.y()) * fy, w * fx, h * fy)
+        fx, fy = small.width() / w, small.height() / (reach + h)
+        self._glass_src = QRectF(0, reach * fy, w * fx, h * fy)
         self._glass_dirty = False
         self._glass_at = time.monotonic()
+        self._glass_cost = 0.8 * self._glass_cost + 0.2 * (time.perf_counter() - started)
         self.update()
+
+    def _going_on(self, src: QWidget, top: int) -> list[QScrollArea]:
+        """The scrolling pages that end at the bar (outermost only: not a scroll area inside a page)."""
+        found = [a for a in src.findChildren(QScrollArea)
+                 if a.isVisible() and a.widget() is not None
+                 and abs(a.viewport().mapTo(src, QPoint(0, a.viewport().height())).y() - top) <= 2]
+        return [a for a in found if not any(o is not a and o.isAncestorOf(a) for o in found)]
 
     def paintEvent(self, e) -> None:  # noqa: N802 - frosted glass (or nothing on the full-screen song page)
         if self.immersive:

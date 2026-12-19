@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QPoint,
+    QPointF,
     QPropertyAnimation,
     QRect,
     QRectF,
@@ -22,7 +23,18 @@ from PySide6.QtCore import (
     Signal,
     QVariantAnimation,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+    QStaticText,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
@@ -118,6 +130,73 @@ def _elide(fm: QFontMetrics, text: str, width: int) -> str:
     return fm.elidedText(text or "", Qt.TextElideMode.ElideRight, max(0, width))
 
 
+class TextCache:
+    """Text laid out once and drawn from then on.
+
+    Scrolling redraws every visible row and card on every frame, and shaping + eliding the same strings again
+    (with new fonts and font metrics each time) was most of a scroll frame's time. A QStaticText per
+    (font, text, width) is ~3x faster to draw, and it is drawn straight onto the window like drawText - the
+    same pixels, ClearType included (tests/test_drawing.py compares them).
+    """
+
+    LIMIT = 10000              # entries; then it starts over (a few MB at most)
+    NO_ELIDE = -1
+
+    def __init__(self) -> None:
+        self._metrics: dict[str, QFontMetrics] = {}
+        self._texts: dict[tuple, tuple[QStaticText, str, int, float]] = {}
+        self._fonts: dict[tuple, QFont] = {}
+
+    def metrics(self, font: QFont) -> QFontMetrics:
+        key = font.key()
+        fm = self._metrics.get(key)
+        if fm is None:
+            fm = self._metrics[key] = QFontMetrics(font)
+        return fm
+
+    def font(self, key: tuple, make: Callable[[], QFont]) -> QFont:
+        """A derived font (bold, smaller...), built once per *key*."""
+        f = self._fonts.get(key)
+        if f is None:
+            f = self._fonts[key] = make()
+        return f
+
+    def get(self, font: QFont, text: str, width: int) -> tuple[QStaticText, str, int, float]:
+        """(laid out, the text as shown - elided to *width* px unless NO_ELIDE, its advance, its line height -
+        taller than the font's when a fallback font draws part of it, e.g. Japanese in a Latin font)."""
+        key = (font.key(), text, width)
+        hit = self._texts.get(key)
+        if hit is None:
+            fm = self.metrics(font)
+            shown = text or "" if width == self.NO_ELIDE else fm.elidedText(text or "", Qt.TextElideMode.ElideRight,
+                                                                             max(0, width))
+            st = QStaticText(shown)
+            st.setTextFormat(Qt.TextFormat.PlainText)
+            st.prepare(QTransform(), font)
+            hit = (st, shown, fm.horizontalAdvance(shown), st.size().height() if shown else fm.height())
+            if len(self._texts) >= self.LIMIT:
+                self._texts.clear()
+            self._texts[key] = hit
+        return hit
+
+    def draw(self, p: QPainter, font: QFont, rect: QRect, text: str, width: int | None = None,
+             align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft) -> tuple[str, int]:
+        """What ``p.drawText(rect, align | AlignVCenter, elided(text, width))`` draws (*width*: rect's by
+        default). Returns (the text as shown, its advance)."""
+        st, shown, adv, height = self.get(font, text, rect.width() if width is None else width)
+        p.setFont(font)
+        if height > rect.height() or align & Qt.AlignmentFlag.AlignHCenter or font.underline():
+            # (drawText clips a line taller than its box, centres by the exact text width and places an
+            # underline a little differently: let it - the hovered link is the only underlined text)
+            p.drawText(rect, int(align | Qt.AlignmentFlag.AlignVCenter), shown)
+        elif shown:
+            p.drawStaticText(QPointF(rect.x(), rect.y() + (rect.height() - height) / 2), st)
+        return shown, adv
+
+
+TEXT = TextCache()
+
+
 def scaled_font(font: QFont, factor: float, weight: QFont.Weight | None = None) -> QFont:
     """*font* scaled by *factor* (the style sheet sets pixel sizes, so pointSizeF() may be -1)."""
     f = QFont(font)
@@ -128,6 +207,19 @@ def scaled_font(font: QFont, factor: float, weight: QFont.Weight | None = None) 
     if weight is not None:
         f.setWeight(weight)
     return f
+
+
+def _weighted(font: QFont, weight: QFont.Weight) -> QFont:
+    f = QFont(font)
+    f.setWeight(weight)
+    return f
+
+
+def _tiny(small: QFont) -> QFont:
+    """The card's detail line ("11 TRACKS")."""
+    tiny = scaled_font(small, 0.85)
+    tiny.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
+    return tiny
 
 
 def images_sized(url: str, size: int) -> str:
@@ -154,22 +246,35 @@ def link_spans(fm: QFontMetrics, links: list[tuple[str | None, str]], rect: QRec
     return spans
 
 
+_SPANS: dict[tuple, list[tuple[int, int, str | None, str]]] = {}
+
+
 def paint_links(p: QPainter, font: QFont, links: list[tuple[str | None, str]], rect: QRect, color: QColor,
                 hovered: int = -1) -> None:
     """Draw link_spans() text; the hovered name (index) is underlined, like a web link."""
-    fm = QFontMetrics(font)
-    spans = link_spans(fm, links, rect)
+    key = (font.key(), tuple(links), rect.width(), rect.height())
+    spans = _SPANS.get(key)
+    if spans is None:                       # (laid out once: x offset, width, id, the name as shown)
+        if len(_SPANS) >= TextCache.LIMIT:
+            _SPANS.clear()
+        spans = _SPANS[key] = [(r.x(), r.width(), link_id, name)          # (laid out from x = 0)
+                               for r, link_id, name in link_spans(TEXT.metrics(font), links, QRect(0, 0, *key[2:]))]
+    under = TEXT.font(("underline", key[0]), lambda: _underlined(font))
     p.setPen(color)
-    for i, (r, link_id, name) in enumerate(spans):
-        f = QFont(font)
-        f.setUnderline(i == hovered and link_id is not None)
-        p.setFont(f)
-        p.drawText(r, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), name)
+    for i, (dx, w, link_id, name) in enumerate(spans):
+        x = rect.x() + dx
+        TEXT.draw(p, under if i == hovered and link_id is not None else font, QRect(x, rect.y(), w, rect.height()),
+                  name, TextCache.NO_ELIDE)
         if i < len(spans) - 1:
-            p.setFont(font)
-            p.drawText(QRect(r.right() + 1, r.y(), fm.horizontalAdvance(", ") + 2, r.height()),
-                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), ",")
+            TEXT.draw(p, font, QRect(x + w, rect.y(), TEXT.metrics(font).horizontalAdvance(", ") + 2,
+                                     rect.height()), ",", TextCache.NO_ELIDE)
     p.setFont(font)
+
+
+def _underlined(font: QFont) -> QFont:
+    f = QFont(font)
+    f.setUnderline(True)
+    return f
 
 
 def link_at(fm: QFontMetrics, links: list[tuple[str | None, str]], rect: QRect, pos: QPoint) -> int:
@@ -347,20 +452,45 @@ class FlowLayout(QLayout):
 
 # ----------------------------------------------------------------- motion
 
+def scroll_quantum() -> int:
+    """The smallest scroll step that is a whole number of screen pixels: 1 at 100 % or 200 % zoom, 10 at 110 %
+    (10 px = 11 on screen), 4 at 125 %, 2 at 150 %. Qt scrolls a page by moving what's on screen only for
+    such steps; any other step redraws the whole page."""
+    from .icons import screen_dpr
+
+    dpr = screen_dpr()
+    for n in range(1, 21):
+        if abs(n * dpr - round(n * dpr)) < 1e-3:
+            return n
+    return 1
+
+
 def animate_scroll(bar: QScrollBar, target: int, duration: int = 260) -> None:
     """Glide a scroll bar to *target* (ease-out)."""
-    anim: QPropertyAnimation | None = getattr(bar, "_glide", None)
+    anim: QVariantAnimation | None = getattr(bar, "_glide", None)
     if anim is None:
-        anim = QPropertyAnimation(bar, b"value", bar)
+        anim = QVariantAnimation(bar)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(lambda v, b=bar: _glide_step(b, v))
         bar._glide = anim  # type: ignore[attr-defined]
     target = max(bar.minimum(), min(bar.maximum(), int(target)))
     anim.stop()
     anim.setDuration(duration)
-    anim.setStartValue(bar.value())
-    anim.setEndValue(target)
-    anim.start()
+    anim.setStartValue(float(bar.value()))
+    anim.setEndValue(float(target))
     bar._glide_target = target  # type: ignore[attr-defined]
+    anim.start()
+
+
+def _glide_step(bar: QScrollBar, value: float) -> None:
+    """One frame of a glide. Moving fast, it moves in whole screen pixels (scroll_quantum), which Qt draws by
+    moving what's on screen; the slow end goes to the exact positions (never notchy)."""
+    cur = bar.value()
+    q = scroll_quantum()
+    if q > 1 and abs(value - cur) >= q:
+        bar.setValue(cur + q * int((value - cur) / q))
+    else:
+        bar.setValue(round(value))
 
 
 class SmoothScroll(QObject):
@@ -464,19 +594,7 @@ class TrackModel(QAbstractTableModel):
         if role == TRACK_ROLE:
             return t
         if role == Qt.ItemDataRole.DisplayRole:
-            col = index.column()
-            if col == COL_NUM:
-                return str(self.numbers[index.row()] if self.numbers else index.row() + 1)
-            if col == COL_TITLE:
-                return t.title
-            if col == COL_ARTIST:
-                return t.artist
-            if col == COL_ALBUM:
-                return t.album
-            if col == COL_ADDED:
-                return added_label(t.date_added)
-            if col == COL_TIME:
-                return fmt_time(t.duration)
+            return self.text(index.row(), index.column())
         if role == Qt.ItemDataRole.ToolTipRole:
             col = index.column()
             if col == COL_NUM:
@@ -510,6 +628,23 @@ class TrackModel(QAbstractTableModel):
 
     def is_favorite(self, t: TrackRef) -> bool:
         return t.id in self._favorites()
+
+    def text(self, row: int, col: int) -> str | None:
+        """A cell's text (what DisplayRole returns)."""
+        t = self.tracks[row]
+        if col == COL_NUM:
+            return str(self.numbers[row] if self.numbers else row + 1)
+        if col == COL_TITLE:
+            return t.title
+        if col == COL_ARTIST:
+            return t.artist
+        if col == COL_ALBUM:
+            return t.album
+        if col == COL_ADDED:
+            return added_label(t.date_added)
+        if col == COL_TIME:
+            return fmt_time(t.duration)
+        return None
 
     def set_playing(self, track_id: str | None) -> None:
         if track_id != self.playing_id:
@@ -550,7 +685,8 @@ class TrackDelegate(QStyledItemDelegate):
 
     def paint(self, p: QPainter, opt: QStyleOptionViewItem, index: QModelIndex) -> None:
         model: TrackModel = self.view.source
-        t: TrackRef = index.data(TRACK_ROLE)
+        row = self.view.proxy.mapToSource(index).row()        # (not index.data(): a round trip through Qt)
+        t: TrackRef = model.tracks[row]
         col = index.column()
         r = opt.rect
         p.save()
@@ -564,8 +700,8 @@ class TrackDelegate(QStyledItemDelegate):
         playing = t.id == model.playing_id
         muted = QColor(theme.MUTED if t.available else theme.DIM)
         white = QColor(theme.ACCENT if playing else (theme.TEXT if t.available else theme.DIM))
-        font = QFont(opt.font)
-        fm = QFontMetrics(font)
+        font = opt.font
+        fkey = font.key()
         if col == COL_TITLE:
             x = r.x() + 6
             if self.view.show_covers:
@@ -574,20 +710,16 @@ class TrackDelegate(QStyledItemDelegate):
                     pm = images.placeholder(COVER, "note", 2)
                 p.drawPixmap(x, r.y() + (r.height() - COVER) // 2, pm)
                 x += COVER + 12
-            bold = QFont(font)
-            bold.setWeight(QFont.Weight.Medium)
-            p.setFont(bold)
+            bold = TEXT.font(("medium", fkey), lambda: _weighted(font, QFont.Weight.Medium))
             p.setPen(white)
-            bfm = QFontMetrics(bold)
             avail = r.right() - x - (26 if t.explicit else 6)
-            text = _elide(bfm, t.title, avail)
-            p.drawText(QRect(x, r.y(), avail, r.height()), int(Qt.AlignmentFlag.AlignVCenter), text)
+            _text, advance = TEXT.draw(p, bold, QRect(x, r.y(), avail, r.height()), t.title)
             if t.explicit:
-                ex = x + bfm.horizontalAdvance(text) + 8
+                ex = x + advance + 8
                 box = QRect(ex, r.center().y() - 8, 16, 16)
                 p.setPen(QColor(theme.MUTED))
                 p.drawRoundedRect(box, 3, 3)
-                p.setFont(scaled_font(font, 0.75, QFont.Weight.Bold))
+                p.setFont(TEXT.font(("explicit", fkey), lambda: scaled_font(font, 0.75, QFont.Weight.Bold)))
                 p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), "E")
         elif col in (COL_MORE, COL_ADD, COL_FAV):
             pm = None
@@ -612,11 +744,8 @@ class TrackDelegate(QStyledItemDelegate):
             color = QColor(theme.TEXT if col == COL_ARTIST else "#d9d9d9") if t.available else muted
             paint_links(p, font, self.view.links_for(t, col), self.view.link_rect(r), color, hovered_idx)
         else:
-            text = index.data(Qt.ItemDataRole.DisplayRole) or ""
             p.setPen(muted)
-            p.setFont(font)
-            p.drawText(r.adjusted(10, 0, -6, 0), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                       _elide(fm, text, r.width() - 16))
+            TEXT.draw(p, font, r.adjusted(10, 0, -6, 0), model.text(row, col) or "", r.width() - 16)
         p.restore()
 
     def sizeHint(self, opt: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
@@ -1010,9 +1139,9 @@ class CardDelegate(QStyledItemDelegate):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         hover = bool(opt.state & QStyle.StateFlag.State_MouseOver)
         kind = card_kind(ref)
-        bold = QFont(opt.font)
-        bold.setWeight(QFont.Weight.DemiBold)
-        small = scaled_font(opt.font, 0.92)
+        fkey = opt.font.key()
+        bold = TEXT.font(("demibold", fkey), lambda: _weighted(opt.font, QFont.Weight.DemiBold))
+        small = TEXT.font(("small", fkey), lambda: scaled_font(opt.font, 0.92))
         if self.view.tiles:
             path = QPainterPath()
             path.addRoundedRect(r.adjusted(0, 0, -6, -6), 6, 6)
@@ -1022,19 +1151,15 @@ class CardDelegate(QStyledItemDelegate):
             p.drawPixmap(r.x(), r.y(), pm)
             x = r.x() + size + 12
             w = r.right() - x - 12
-            p.setFont(bold)
             p.setPen(QColor(theme.TEXT))
-            p.drawText(QRect(x, r.y() + 10, w, 20), int(Qt.AlignmentFlag.AlignVCenter),
-                       _elide(QFontMetrics(bold), card_title(ref), w))
+            TEXT.draw(p, bold, QRect(x, r.y() + 10, w, 20), card_title(ref))
             links = card_links(ref)
             if links:
                 paint_links(p, small, links, QRect(x, r.y() + 30, w, 18), QColor(theme.MUTED),
                             self.view.hovered_link(index))
             else:
-                p.setFont(small)
                 p.setPen(QColor(theme.MUTED))
-                p.drawText(QRect(x, r.y() + 30, w, 18), int(Qt.AlignmentFlag.AlignVCenter),
-                           _elide(QFontMetrics(small), card_subtitle(ref), w))
+                TEXT.draw(p, small, QRect(x, r.y() + 30, w, 18), card_subtitle(ref))
             p.restore()
             return
         size = self.view.card
@@ -1053,10 +1178,8 @@ class CardDelegate(QStyledItemDelegate):
                 play = icons.pixmap("play", "#000000", 18)
                 p.drawPixmap(c.x() - 8, c.y() - 9, play)
         align = Qt.AlignmentFlag.AlignHCenter if kind == "artist" else Qt.AlignmentFlag.AlignLeft
-        p.setFont(bold)
         p.setPen(QColor(theme.TEXT))
-        p.drawText(QRect(r.x(), r.y() + size + 8, size, 20), int(align | Qt.AlignmentFlag.AlignVCenter),
-                   _elide(QFontMetrics(bold), card_title(ref), size))
+        TEXT.draw(p, bold, QRect(r.x(), r.y() + size + 8, size, 20), card_title(ref), align=align)
         sub, detail = card_lines(ref, self.view.details)
         p.setFont(small)
         p.setPen(QColor(theme.MUTED))
@@ -1065,11 +1188,9 @@ class CardDelegate(QStyledItemDelegate):
             paint_links(p, small, links, QRect(r.x(), r.y() + size + 28, size, 18), QColor(theme.MUTED),
                         self.view.hovered_link(index))
         elif sub:
-            p.drawText(QRect(r.x(), r.y() + size + 28, size, 18), int(align | Qt.AlignmentFlag.AlignVCenter),
-                       _elide(QFontMetrics(small), sub, size))
+            TEXT.draw(p, small, QRect(r.x(), r.y() + size + 28, size, 18), sub, align=align)
         if detail:
-            tiny = scaled_font(small, 0.85)
-            tiny.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
+            tiny = TEXT.font(("tiny", fkey), lambda: _tiny(small))
             p.setFont(tiny)
             p.setPen(QColor(theme.DIM))
             p.drawText(QRect(r.x(), r.y() + size + (46 if sub else 28), size, 14), int(align), detail)
@@ -1088,15 +1209,38 @@ class CardDelegate(QStyledItemDelegate):
                                   radius)
 
 
-def leave_room(area: QAbstractScrollArea, px: int) -> None:
-    """*area* runs on under the floating player bar: keep its scroll bar's handle clear of the bar."""
-    area.verticalScrollBar().setStyleSheet(f"QScrollBar:vertical {{ margin: 2px 2px {px + 2}px 2px; }}"
-                                           if px else "")
+def keep_opaque(widget: QWidget, e: QEvent) -> None:
+    """For a widget that paints every pixel itself (call from its event()): the style sheet clears
+    WA_OpaquePaintEvent when it styles the widget, so set it again."""
+    if e.type() in (QEvent.Type.Polish, QEvent.Type.StyleChange):
+        widget.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+
+class SolidPage(QWidget):
+    """A page's scrolling content, on a solid background.
+
+    A see-through page is redrawn whole on every scroll step (~10-25 ms at 2560 px); an opaque one Qt scrolls
+    by moving what is already on screen and drawing only the strip that comes into view (~2 ms) - which is why
+    pages also stop at the player bar instead of running on under it (a widget on top stops that too).
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+    def event(self, e: QEvent) -> bool:  # noqa: D102
+        handled = super().event(e)
+        keep_opaque(self, e)
+        return handled
+
+    def paintEvent(self, e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.fillRect(e.rect(), QColor(theme.BG))
+        p.end()
 
 
 class RoomListView(QListView):
-    """A list that runs on under the floating player bar: it scrolls *bottom_room* px further, so its last
-    items can be brought clear of the bar."""
+    """A list that can scroll *bottom_room* px past its last item (a margin at its end)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1104,8 +1248,26 @@ class RoomListView(QListView):
 
     def set_bottom_room(self, px: int) -> None:
         self.bottom_room = px
-        leave_room(self, px)
         self.updateGeometries()
+
+    def set_solid(self, on: bool = True) -> None:
+        """Draw on a solid background, so scrolling moves what's on screen instead of redrawing the whole list
+        (see SolidPage)."""
+        self._solid = on
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, on)
+        self.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj: QObject, e: QEvent) -> bool:  # noqa: N802
+        if getattr(self, "_solid", False) and obj is self.viewport():
+            keep_opaque(obj, e)
+        return super().eventFilter(obj, e)
+
+    def paintEvent(self, e) -> None:  # noqa: N802
+        if getattr(self, "_solid", False):
+            p = QPainter(self.viewport())
+            p.fillRect(e.rect(), QColor(theme.BG))
+            p.end()
+        super().paintEvent(e)
 
     def updateGeometries(self) -> None:  # noqa: N802 - Qt sets the scroll range here; add the room
         super().updateGeometries()
@@ -1446,6 +1608,12 @@ class Backdrop(QWidget):
         self._fade.valueChanged.connect(self._step)
         self._url: str | None = None
         images.get_loader().loaded.connect(self._loaded)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)   # (paints every pixel: see SolidPage)
+
+    def event(self, e: QEvent) -> bool:  # noqa: D102
+        handled = super().event(e)
+        keep_opaque(self, e)
+        return handled
 
     def _step(self, v) -> None:
         self._mix = float(v)

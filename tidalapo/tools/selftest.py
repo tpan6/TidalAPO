@@ -109,6 +109,45 @@ def run() -> int:
 
     results.append(_check("EQ + rate following through libmpv (null output)", eq_playback))
 
+    def loudness_measuring():
+        """What the background loudness measuring runs: EBU R128 through mpv's filters (a -20 dBFS tone: -20 LUFS)."""
+        from tidalapo.audio.loudness import _r128
+        from tidalapo.audio.mpv_loader import StreamOpener, create_player, import_mpv
+        from tidalapo.tools.signals import write_tone_wav
+
+        mpv = import_mpv()
+        with tempfile.TemporaryDirectory() as td:
+            f = write_tone_wav(Path(td) / "r128.wav", 48000, 4.0, 1000.0, -20.0)
+            p = create_player(mpv, ao="null", ao_null_untimed=True, video=False, idle=True, load_scripts=False,
+                              keep_open=True, af="@raw:lavfi=[ebur128=peak=true:metadata=1]")
+            opener = StreamOpener(mpv, p)
+            try:
+                opener.load(str(f))
+                end, started, got = time.monotonic() + 15, False, None
+                while time.monotonic() < end:
+                    time.sleep(0.05)
+                    started = started or not p.idle_active
+                    if started and p.eof_reached:
+                        got = _r128(getattr(p, "af-metadata/raw", None))
+                        break
+            finally:
+                p.terminate()
+                opener.release()
+        if got is None or abs(got[0] + 20.0) > 0.3:
+            raise RuntimeError(f"unexpected loudness: {got}")
+        return f"{got[0]:.1f} LUFS, true peak {got[1]:.1f} dBTP (expected -20.0 LUFS)"
+
+    results.append(_check("loudness measuring (EBU R128 through libmpv)", loudness_measuring))
+
+    def resampler():
+        from tidalapo.audio.mpv_engine import soxr_available
+        from tidalapo.audio.mpv_loader import import_mpv
+
+        return ("SoX, very high quality" if soxr_available(import_mpv())
+                else "FFmpeg's default (this libmpv has no SoX)") + " - used only when resampling can't be avoided"
+
+    results.append(_check("resampler", resampler))
+
     def keyring_backend():
         import keyring
 

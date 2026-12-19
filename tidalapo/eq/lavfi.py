@@ -103,27 +103,46 @@ def peak_monitor_lavfi() -> str:
     return "astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level"
 
 
+#: The spectrum display's bands: 1/6 octave apart, 20 Hz - 20 kHz (1 kHz is one of them).
+SPECTRUM_BANDS: tuple[float, ...] = tuple(round(1000 * 2 ** (k / 6), 1) for k in range(-34, 27))
+SPECTRUM_WIDTH_OCT = 1 / 6
+#: Samples per measurement: the spectrum and the live level follow the music in steps this short (23 ms at
+#: 44.1 kHz, 11 ms at 96 kHz) instead of the decoder's blocks (up to ~90 ms).
+METER_BLOCK = 1024
+
+
 def level_monitor_lavfi() -> str:
-    """The live level and the song's true peak, as frame metadata.
+    """What reaches the DAC, measured as frame metadata - without changing a sample of it.
 
-    * astats starting over on every frame: each frame carries its own peak (``lavfi.astats.Overall.Peak_level``,
-      dBFS), i.e. the live level;
-    * ebur128 with true-peak detection: the highest peak since the song started, including the peaks between
-      samples that a DAC's reconstruction filter produces (``lavfi.r128.true_peak``, linear) - what decides
-      whether the DAC clips.
+    The music is cut into METER_BLOCK-sample blocks and split: the music itself, and a mono copy that goes
+    through one band-pass pair (1/6 octave, 4th order) per spectrum band. They are merged as extra channels so
+    that one astats, starting over on every block, measures every band: channel 3 + i is the RMS level of
+    SPECTRUM_BANDS[i]. The extra channels are then dropped again (pan keeps channels 1-2 exactly), a second
+    astats takes the music's peaks (the live level), and ebur128 adds the song's true peak
+    (``lavfi.r128.true_peak``, linear) - what decides whether the DAC clips.
+    tests/test_bitperfect.py proves the music comes out bit-identical.
 
-    mpv exposes them as ``af-metadata/<LEVEL_LABEL>`` (its own label, so the per-frame peak doesn't overwrite
-    the song's sample peak of the EQ graph's astats, which uses the same key). Neither changes the audio.
+    mpv exposes it all as ``af-metadata/<LEVEL_LABEL>``.
     """
-    return ("astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,"
-            "ebur128=peak=true:metadata=1")
+    n = len(SPECTRUM_BANDS)
+    width = _fmt(SPECTRUM_WIDTH_OCT)
+    bands = "".join(f"[b{i}]bandpass=f={_fmt(f)}:width_type=o:width={width},"
+                    f"bandpass=f={_fmt(f)}:width_type=o:width={width}[s{i}];" for i, f in enumerate(SPECTRUM_BANDS))
+    return (f"asetnsamples=n={METER_BLOCK}:p=0,asplit=2[m][x];[x]pan=mono|c0=0.5*c0+0.5*c1,asplit={n}"
+            + "".join(f"[b{i}]" for i in range(n)) + ";" + bands
+            + "[m]" + "".join(f"[s{i}]" for i in range(n)) + f"amerge=inputs={n + 1},"
+            + "astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,"
+            + "pan=stereo|c0=c0|c1=c1,"
+            + "astats=metadata=1:reset=1:measure_perchannel=Peak_level:measure_overall=none,"
+            + "ebur128=peak=true:metadata=1")
 
 
-def build_graph(preset: EqPreset, *, peak_monitor: bool = True) -> str:
-    """The libavfilter graph string (comma separated chain)."""
+def build_graph(preset: EqPreset, *, peak_monitor: bool = True, gain_db: float = 0.0) -> str:
+    """The libavfilter graph string (comma separated chain). *gain_db* (loudness matching) joins the preamp:
+    still one gain stage."""
     stages: list[str] = []
-    if preset.preamp_db != 0.0:
-        stages.append(preamp_to_lavfi(preset.preamp_db))
+    if preset.preamp_db + gain_db != 0.0:
+        stages.append(preamp_to_lavfi(preset.preamp_db + gain_db))
     stages.extend(filter_to_lavfi(f) for f in preset.enabled_filters)
     if peak_monitor:
         stages.append(peak_monitor_lavfi())
@@ -132,17 +151,27 @@ def build_graph(preset: EqPreset, *, peak_monitor: bool = True) -> str:
     return ",".join(stages)
 
 
+def build_chain(preset: EqPreset | None, gain_db: float = 0.0, monitor: bool = True, label: str = EQ_LABEL) -> str:
+    """Value for mpv's ``af`` property: the EQ (*preset*, or None) with the loudness-matching *gain_db* in its
+    preamp - or that gain alone - then, with *monitor*, the meter tap (level_monitor_lavfi). Nothing at all:
+    "" (the music goes to the DAC untouched)."""
+    parts = []
+    if preset is not None or gain_db != 0.0:
+        graph = build_graph(preset or EqPreset("gain"), peak_monitor=monitor, gain_db=gain_db)
+        if any(ch in graph for ch in "[]"):
+            raise ValueError("graph contains characters that cannot be quoted for mpv")
+        parts.append(f"@{label}:lavfi=[{graph}]")
+    if monitor:
+        tap = level_monitor_lavfi()
+        parts.append(f"@{LEVEL_LABEL}:lavfi=graph=%{len(tap.encode())}%{tap}")   # (%n%: mpv's quoting)
+    return ",".join(parts)
+
+
 def build_mpv_af(preset: EqPreset | None, *, peak_monitor: bool = True, label: str = EQ_LABEL) -> str:
-    """Value for mpv's ``af`` property. ``None`` (bypass) -> empty chain."""
+    """Value for mpv's ``af`` property for *preset*. ``None`` (bypass) -> empty chain."""
     if preset is None:
         return ""
-    graph = build_graph(preset, peak_monitor=peak_monitor)
-    if any(ch in graph for ch in "[]"):
-        raise ValueError("graph contains characters that cannot be quoted for mpv")
-    af = f"@{label}:lavfi=[{graph}]"
-    if peak_monitor:
-        af += f",@{LEVEL_LABEL}:lavfi=[{level_monitor_lavfi()}]"
-    return af
+    return build_chain(preset, 0.0, peak_monitor, label)
 
 
 def build_ffmpeg_af(preset: EqPreset) -> str:

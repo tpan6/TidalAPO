@@ -947,6 +947,10 @@ class EqualizerView(QWidget):
         self.line_note = label("Line out: this device plays without EQ (bit-perfect). Your EQ is kept and comes "
                                "back in phone out - you can still edit it here.", "infoNote", wrap=True)
         lay.addWidget(self.line_note)
+        from .spectrum import SpectrumView
+
+        self.spectrum = SpectrumView(lambda: getattr(c.engine, "spectrum", lambda: None)())
+        lay.addWidget(self.spectrum)
         self.tabs = QTabBar()
         for mode in MODES:
             self.tabs.addTab(MODE_LABELS[mode])

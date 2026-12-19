@@ -14,6 +14,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from tidalapo.audio.engine import AudioDevice, EngineStatus, OutputSettings, PlaybackEngine, PlaybackItem
+from tidalapo.audio.loudness import Job, LoudnessStore, Plan, eq_signature, filters_only
 from tidalapo.eq import ApoImportResult, EqPreset, analyse, parse_apo_file
 from tidalapo.eq.device_eq import MODE_LABELS, DeviceEq, ParamFilter, filters_from_preset
 from tidalapo.eq import system_eq
@@ -50,6 +51,7 @@ class Controller(QObject):
     statusChanged = Signal(object)        # EngineStatus
     devicesChanged = Signal(object)       # list[AudioDevice]
     queueChanged = Signal()
+    loudnessChanged = Signal()            # loudness matching: setting, this song's gain, a song measured
     currentChanged = Signal(int)
     message = Signal(str, str)            # level ("info"|"warning"|"error"), text
     authChanged = Signal(str, str)        # AuthState value, account summary
@@ -110,6 +112,15 @@ class Controller(QObject):
         self.queue.repeat_one = settings.repeat == "one"
         self.engine = engine_factory(self)
         self.last_status = self.engine.status()
+        # loudness matching: measurements live next to the presets (data dir; a test's own folder in tests)
+        self.loudness = LoudnessStore(self.presets.directory.parent / "loudness.json")
+        self._analyzer = None
+        self._match: tuple[str, float | None, float | None] | None = None   # this song: key, TIDAL gain, peak
+        self._naming = False                   # looking up names of songs measured before titles were kept
+        self.queueChanged.connect(self._measure_soon)   # (a queue changed or reordered: what's in line follows)
+        self.authChanged.connect(lambda *_: self._measure_soon())   # (TIDAL songs wait for the login)
+        self._unnameable: set[str] = set()
+        self.match_plan: Plan | None = None
         self._eq_timer = QTimer(self)
         self._eq_timer.setSingleShot(True)
         self._eq_timer.setInterval(90)          # live EQ edits (dragging) are applied at most ~11x/s
@@ -201,7 +212,14 @@ class Controller(QObject):
                 return
             self._pending_autoplay = None
             self.resume_at = None          # a track is open now: the remembered spot has been used (or replaced)
+            info = item.stream_info
+            self._match = (self.track_key(track), info.replay_gain if info else None,
+                           info.peak_amplitude if info else None)
+            if self.loudness_active():
+                self._apply_eq()           # (this song's matching gain, set before it opens)
+                self.loudnessChanged.emit()
             self.engine.load(item, start=start, autoplay=autoplay)
+            self._measure_soon()
 
         def failed(exc: BaseException) -> None:
             self.busy.emit(False, "")
@@ -695,7 +713,8 @@ class Controller(QObject):
         # same EQ when "all of Windows" is on: then TidalAPO leaves it out (applied once, never twice).
         # Exclusive mode bypasses Equalizer APO, so there TidalAPO always applies it itself.
         own = enabled and not (self.system_eq_covers() and not self.settings.exclusive)
-        self.engine.set_eq(preset, own)
+        # (matching follows the EQ you hear - TidalAPO's own, or the same one applied by Equalizer APO)
+        self.engine.set_eq(preset, own, self._match_gain(preset if enabled else None))
         self.eqChanged.emit(preset, enabled)
         if hasattr(self, "_sys_timer"):
             self._sys_timer.start()
@@ -793,6 +812,176 @@ class Controller(QObject):
                 self._sys_timer.start()
             self.systemEqChanged.emit()
         self._apo_watch.fileChanged.connect(changed)
+
+    # ------------------------------------------------ loudness matching
+    @staticmethod
+    def track_key(track: TrackRef) -> str:
+        return f"{track.provider}:{track.id}"
+
+    def loudness_active(self) -> bool:
+        """Matching is on - and this device isn't in line out (bit-perfect: nothing changes the music)."""
+        return bool(self.settings.loudness_match) and not self.is_line_out()
+
+    def _match_gain(self, eq: EqPreset | None) -> float:
+        """The current song's matching gain, for EQ *eq*: the one you hear (whoever applies it), or None."""
+        self.match_plan = None
+        if not self.loudness_active() or self._match is None:
+            return 0.0
+        key, tidal_gain, tidal_peak = self._match
+        self.match_plan = self.loudness.plan(key, eq_signature(eq), eq.preamp_db if eq else 0.0,
+                                             self.settings.loudness_target, tidal_gain, tidal_peak)
+        return self.match_plan.gain_db
+
+    def _heard_eq(self) -> EqPreset | None:
+        """The EQ you hear now (None: none). In shared mode with "all of Windows" on, Equalizer APO applies it
+        instead of TidalAPO - the same EQ, so loudness matching must count it all the same (it didn't: shared
+        mode then played ~5 dB quieter than exclusive)."""
+        st = self.eq_state()
+        preset = self.effective_preset()
+        if not (st.enabled and not self.is_line_out() and preset is not None and not preset.is_flat):
+            return None
+        return preset
+
+    #: Songs kept waiting to be measured (the playing one first); and how far down the play queue to look.
+    MEASURE_AHEAD, MEASURE_LOOK = 3, 200
+
+    def _measure_soon(self) -> None:
+        """Keep the background measuring busy: the playing song first, then the next play-queue songs not
+        measured yet (through the EQ you hear) - up to MEASURE_AHEAD in line at a time. Called when a song
+        starts, when one finishes measuring and when the queue changes, so it works its way down the queue."""
+        if not self.loudness_active():
+            return
+        eq = self._heard_eq()
+        sig, filters = eq_signature(eq), filters_only(eq)
+        if self._analyzer is None:
+            from tidalapo.audio.loudness import Analyzer
+            from tidalapo.audio.mpv_loader import import_mpv
+
+            try:
+                self._analyzer = Analyzer(import_mpv(), self.loudness,
+                                          lambda key: self._dispatch.call.emit(self._measured, key),
+                                          lambda key: self._dispatch.call.emit(self._measuring, key))
+            except Exception:
+                log.info("loudness analysis unavailable", exc_info=True)
+                return
+        an = self._analyzer
+        cur = self.queue.current()
+        tidal_ok = self.is_logged_in            # (at startup the queue is back before the login: those wait for it)
+        busy = an.current
+        jobs: list[Job] = []
+        for t in [cur, *self.queue.upcoming()[:self.MEASURE_LOOK]] if cur else self.queue.upcoming()[:self.MEASURE_LOOK]:
+            if len(jobs) >= self.MEASURE_AHEAD:
+                break
+            key = self.track_key(t)
+            if (t.provider == "tidal" and not tidal_ok) or self.loudness.has(key, sig) \
+                    or (busy is not None and (busy.key, busy.sig) == (key, sig)):
+                continue
+            jobs.append(Job(key, lambda t=t: self._resolve(t), filters, sig, title=t.title, artist=t.artist))
+        an.follow(jobs)                         # (the playing song first; songs no longer coming up leave the line)
+
+    def _name_unknown_songs(self) -> None:
+        """Songs measured before titles were kept show as "TIDAL track <id>": look their names up on TIDAL
+        (in the background, 25 at a time) and keep them."""
+        from tidalapo.providers.base import AuthState
+
+        if self._naming or self.tidal.auth_state() is not AuthState.LOGGED_IN:
+            return
+        missing = [k for k in self.loudness.unnamed() if k.startswith("tidal:") and k not in self._unnameable][:25]
+        if not missing:
+            return
+        self._naming = True
+
+        def fetch() -> dict[str, tuple[str, str] | None]:
+            names: dict[str, tuple[str, str] | None] = {}
+            for key in missing:
+                try:
+                    t = self.tidal.track(key.split(":", 1)[1])
+                    names[key] = (t.title, t.artist)
+                except Exception:
+                    names[key] = None
+            return names
+
+        def done(names: dict[str, tuple[str, str] | None]) -> None:
+            self._naming = False
+            for key, name in names.items():
+                if name and name[0]:
+                    self.loudness.set_name(key, *name)
+                else:
+                    self._unnameable.add(key)          # (gone from TIDAL: keep its id; tried again next start)
+            self.loudness.save()
+            self.loudnessChanged.emit()
+
+        def failed(_exc: BaseException) -> None:
+            self._naming = False
+
+        self._worker.run(fetch, done, failed)
+
+    def _measuring(self, key: str) -> None:
+        self._measure_soon()                         # (a song left the line for measuring: the next one joins)
+        self.loudnessChanged.emit()
+
+    def _measured(self, key: str) -> None:
+        if self._match is not None and key == self._match[0]:
+            self._match_gain(self._heard_eq())       # (status only: the gain changes with the next song)
+        self._measure_soon()                         # (the next one in line)
+        self.loudnessChanged.emit()
+
+    def set_loudness_match(self, on: bool) -> None:
+        self.settings.loudness_match = bool(on)
+        self._apply_eq()
+        self._measure_soon()
+        self.loudnessChanged.emit()
+
+    def set_loudness_target(self, lufs: float) -> None:
+        self.settings.loudness_target = float(lufs)
+        self._apply_eq()
+        self.loudnessChanged.emit()
+
+    def loudness_measured_count(self) -> int:
+        return len(self.loudness.tracks)
+
+    def loudness_overview(self, limit: int = 500) -> dict[str, Any]:
+        """For the Loudness tab, three separate lists: "now" (the song being measured, with its progress, or
+        None), "in_line" (waiting to be measured, in order) and "measured" (every song measured so far, newest
+        first: its loudness as heard and gain for the current EQ; "exact" False when it wasn't measured through
+        this EQ, so those are estimates) - plus "unscheduled": play-queue songs not measured or in line yet."""
+        eq = self._heard_eq()
+        sig, preamp, target = eq_signature(eq), (eq.preamp_db if eq else 0.0), self.settings.loudness_target
+        an = self._analyzer
+        names = {self.track_key(t): (t.title, t.artist) for t in [self.queue.current(), *self.queue.upcoming()]
+                 if t is not None}
+        playing = self._match[0] if self._match else None
+
+        def name(key: str, title: str = "", artist: str = "") -> tuple[str, str]:
+            e = self.loudness.get(key) or {}
+            t, a = names.get(key, ("", ""))
+            return (title or e.get("title") or t or f"TIDAL track {key.split(':', 1)[-1]}",
+                    artist or e.get("artist") or a)
+
+        now = None
+        job = getattr(an, "current", None) if an else None
+        if job is not None:
+            t, a = name(job.key, job.title, job.artist)
+            now = {"key": job.key, "title": t, "artist": a, "progress": an.progress}
+        in_line = [dict(zip(("key", "title", "artist"), (j.key, *name(j.key, j.title, j.artist))))
+                   for j in (an.in_line() if an else [])]
+        measured = []
+        for key in reversed(list(self.loudness.tracks)):
+            if len(measured) >= limit:
+                break
+            plan = self.loudness.plan(key, sig, preamp, target)
+            t, a = name(key)
+            measured.append({"key": key, "title": t, "artist": a, "heard": plan.heard_lufs, "gain": plan.gain_db,
+                             "exact": self.loudness.has(key, sig), "playing": key == playing})
+        self._name_unknown_songs()
+        busy = {now["key"]} if now else set()
+        waiting = {r["key"] for r in in_line}
+        unscheduled = sum(1 for key in names if key not in busy and key not in waiting
+                          and not self.loudness.has(key, sig))
+        return {"now": now, "in_line": in_line, "measured": measured, "unscheduled": unscheduled}
+
+    def loudness_busy(self) -> bool:
+        return bool(self._analyzer and self._analyzer.busy_with)
 
     def _apply_eq_soon(self, live: bool) -> None:
         if live:
@@ -1103,6 +1292,8 @@ class Controller(QObject):
         except Exception as exc:
             log.warning("could not save settings: %s", exc)
         self.engine.shutdown()
+        if self._analyzer is not None:
+            self._analyzer.shutdown()
         self._worker.wait_all(2000)
         self.tidal.shutdown()
 

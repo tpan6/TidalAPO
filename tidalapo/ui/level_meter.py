@@ -109,9 +109,6 @@ class LevelMeter(QWidget):
         self._set(None, None, "Not playing")
 
     def update_status(self, st: EngineStatus) -> None:
-        if not st.eq_enabled:
-            self._set(None, None, "EQ off - nothing to measure")
-            return
         if not st.loaded:
             self._set(None, None, "Not playing")
             return

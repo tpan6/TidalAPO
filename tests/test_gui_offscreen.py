@@ -1149,8 +1149,6 @@ def test_narrow_window_layout(app, tmp_path):
 def test_player_bar_is_glass_over_the_page(app, tmp_path):
     from PySide6.QtCore import Qt
 
-    from tidalapo.ui import theme
-
     files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
     w, c, _ = make_window(app, tmp_path, files)
     try:
@@ -1158,11 +1156,11 @@ def test_player_bar_is_glass_over_the_page(app, tmp_path):
         pump(app, 0.3)
         root, bar = w.centralWidget(), w.player
         assert bar.parent() is root and bar.geometry().bottom() == root.height() - 1
-        assert w.body.geometry().bottom() == root.height() - 1           # the page runs on under the bar
+        assert w.body.geometry().bottom() == root.height() - 1 - bar.height()   # pages stop at the bar
         assert bar.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         bar._glass_timer.stop()
         bar._glass_at = 0.0
-        bar._grab_glass()                                                 # the page behind, blurred
+        bar._grab_glass()                                                 # the page, blurred
         assert bar._glass is not None and not bar._glass_dirty
         assert abs(bar._glass_src.height() * bar.GLASS_SCALE - bar.height()) <= bar.GLASS_SCALE
         page = w.current_page()
@@ -1170,15 +1168,55 @@ def test_player_bar_is_glass_over_the_page(app, tmp_path):
         if sa is not None:                                                # scrolling re-takes the glass
             sa.verticalScrollBar().valueChanged.emit(5)
             assert bar._glass_dirty
-            assert page.body.layout().contentsMargins().bottom() >= theme.PLAYER_H   # room at the end
-        w._now_playing("lyrics")                                          # song page: no glass, stops above
+            # opaque, so Qt scrolls it by moving what's on screen (nothing on top of it: it ends at the bar)
+            assert page.body.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        w._now_playing("lyrics")                                          # song page: no glass
         pump(app, 0.2)
         assert not bar.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         assert w.body.geometry().bottom() == root.height() - 1 - bar.height()
         w.close_now_playing()
         pump(app, 0.2)
         assert bar.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        assert w.body.geometry().bottom() == root.height() - 1
+        assert w.body.geometry().bottom() == root.height() - 1 - bar.height()
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
+def test_glass_shows_the_page_going_on_below_the_bar(app, tmp_path):
+    """The page ends at the bar; the glass shows what the page has next (blurred), not black."""
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QAbstractScrollArea, QWidget
+
+    w, c, _ = make_window(app, tmp_path, {})
+    try:
+        w.resize(1300, 800)
+        w.go("eq")
+        pump(app, 0.4)
+        bar = w.player
+        area = next(a for a in w.eq_page.findChildren(QAbstractScrollArea) if hasattr(a, "widget")
+                    and a.widget() is not None and a.isVisible())
+        area.verticalScrollBar().setValue(0)
+        pump(app, 0.2)
+        content, vp = area.widget(), area.viewport()
+        y = content.mapFrom(vp, vp.rect().bottomLeft()).y() + 1          # just below what's visible
+        marker = QWidget(content)
+        marker.setStyleSheet("background: #ff0000;")
+        marker.setGeometry(0, y, content.width(), bar.height())
+        marker.show()
+        pump(app, 0.1)
+        assert bar._going_on(w.body, bar.geometry().top() - w.body.geometry().top()) == [area]
+        bar._grab_glass()
+        img = bar._glass.toImage()
+        mid = img.pixelColor(img.width() // 2 if img.width() < 999 else 400, int(bar._glass_src.center().y()))
+        assert mid.red() > 120 and mid.green() < 80 and mid.blue() < 80, mid.name()   # red: the next content
+        marker.deleteLater()
+        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())       # the page's end: blank
+        pump(app, 0.2)
+        bar._grab_glass()
+        img = bar._glass.toImage()
+        end = img.pixelColor(400, int(bar._glass_src.center().y()))
+        assert end.red() < 60 and QColor(end).lightness() < 60
     finally:
         w.close()
         pump(app, 0.3)
@@ -1430,8 +1468,8 @@ def test_eq_page_level_meter_shows_the_level_now_and_the_songs_peak(app, tmp_pat
 
     base = replace(EngineStatus(OutputSettings()), loaded=True, paused=False, eq_enabled=True, volume=100.0)
     m = LevelMeter()
-    m.update_status(replace(base, eq_enabled=False))
-    assert m.now.text().startswith("EQ off") and m.bar.level is None and m.bar.peak is None
+    m.update_status(replace(base, eq_enabled=False))                       # (measured with the EQ off too)
+    assert m.now.text() == "Now --" and m.bar.level is None and m.bar.peak is None
     assert not m.verdict.isVisibleTo(m)
     m.update_status(replace(base, loaded=False))
     assert m.now.text() == "Not playing"

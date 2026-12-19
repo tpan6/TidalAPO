@@ -106,6 +106,10 @@ class StreamInfo:
     expected_duration: float | None = None
     #: e.g. "BTS (direct FLAC)" or "MPEG-DASH (FLAC in fMP4)".
     delivery: str | None = None
+    #: TIDAL's ReplayGain for the track (dB) and its peak (linear), when known: loudness matching's estimate
+    #: for a song TidalAPO hasn't measured yet.
+    replay_gain: float | None = None
+    peak_amplitude: float | None = None
 
     @property
     def lossy(self) -> bool:
@@ -153,6 +157,8 @@ class EngineStatus:
     level_dbfs: float | None = None
     #: The song's highest post-EQ true peak (dBTP, before volume): incl. the peaks between samples.
     true_peak_dbfs: float | None = None
+    #: Loudness matching: the gain this song plays with (dB; 0 = as mastered).
+    match_gain_db: float = 0.0
     loaded: bool = False
     paused: bool = True
     position: float | None = None
@@ -168,6 +174,8 @@ class EngineStatus:
         steps = []
         if self.eq_enabled:
             steps.append("EQ (64-bit float)")
+        if self.match_gain_db:
+            steps.append(f"loudness matching {self.match_gain_db:+.1f} dB")
         if self.volume < 100:
             steps.append("software volume")
         if self.rate is RateVerdict.RESAMPLED:

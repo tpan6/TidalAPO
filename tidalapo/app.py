@@ -168,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
             window.showMinimized()          # started with Windows: in the taskbar / Dock, no window popping up
         else:
             window.show()
+        from tidalapo.ui import frame_rate
+
+        frame_rate.follow(window)           # animations at the screen's refresh rate (Qt's default: 60 Hz)
     except Exception as exc:
         log.exception("could not open the window")
         QMessageBox.critical(None, "TidalAPO", f"TidalAPO could not open its window:\n{exc}\n\n"

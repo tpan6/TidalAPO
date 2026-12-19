@@ -40,6 +40,9 @@ class AppSettings:
     output_mode: dict = field(default_factory=dict)
     #: The EQ also for the rest of Windows, through Equalizer APO (see tidalapo/eq/system_eq.py).
     system_eq: bool = False
+    #: Loudness matching: every song at the same loudness (LUFS, as heard through the EQ). Off: as mastered.
+    loudness_match: bool = False
+    loudness_target: float = -18.0
     #: Size of everything (Ctrl + / Ctrl - / Ctrl 0): Qt's scale factor, applied when the app starts.
     ui_scale: float = 1.0
     #: Window size and position (QWidget.saveGeometry, base64).
@@ -62,6 +65,11 @@ class AppSettings:
         if s.gapless not in ("no", "weak"):
             s.gapless = "no"  # never allow gapless=yes (it would hold the first track's rate)
         s.volume = min(100.0, max(0.0, float(s.volume)))
+        try:
+            s.loudness_target = min(-10.0, max(-30.0, float(s.loudness_target)))
+        except (TypeError, ValueError):
+            s.loudness_target = -18.0
+        s.loudness_match = bool(s.loudness_match)
         if s.repeat not in ("off", "all", "one"):
             s.repeat = "off"
         if not isinstance(s.device_eq, dict):

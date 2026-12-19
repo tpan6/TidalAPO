@@ -160,3 +160,106 @@ def create_player(mpv_module: Any, **options: Any) -> Any:
             return mpv_module.MPV(**merged)
         finally:
             mpv_module._mpv_set_option_string = original
+
+
+#: FFmpeg's DASH reader - TIDAL's hi-res (and many lossless) streams reach mpv as .mpd manifests - calls libxml2's
+#: xmlCleanupParser() after every manifest it reads, which frees libxml2's global locks. A second player in this
+#: process reading a manifest at that moment then crashes the whole app (an access violation in mpv's "opener"
+#: thread: the playing song and the background loudness measuring opening songs together; two players opening
+#: manifests side by side crash within seconds). So players here open manifests one at a time: _DASH_OPEN is held
+#: from loadfile until that player has finished opening the file (file-loaded, or end-file if it failed) - at most
+#: OPEN_HOLD_S (the manifest is a local file, read in milliseconds). Other streams don't touch libxml2: no wait.
+OPEN_HOLD_S = 5.0
+_DASH_OPEN = threading.Lock()
+
+
+def is_dash(url: str) -> bool:
+    return str(url).split("?", 1)[0].lower().endswith(".mpd")
+
+
+class StreamOpener:
+    """``loadfile`` for one player: a DASH manifest only while no other player in this process is opening one."""
+
+    def __init__(self, mpv_module: Any, player: Any) -> None:
+        ids = mpv_module.MpvEventID
+        self._start, self._loaded, self._end = ids.START_FILE, ids.FILE_LOADED, ids.END_FILE
+        self._player = player
+        self._loading = threading.Lock()   # (one load at a time for this player)
+        self._state = threading.Lock()
+        self._held = False                 # this player holds _DASH_OPEN
+        self._waiting = 0                  # loadfiles whose start-file hasn't come yet
+        self._dash = False                 # the latest one is a manifest
+        self._gen = 0                      # (a newer hold or a release makes older timers void)
+        # Registered once for the player's life: python-mpv walks its callback list without copying it, so adding or
+        # removing callbacks while events are delivered could make it skip the engine's own callback.
+        player.register_event_callback(self._on_event)
+
+    @property
+    def holding(self) -> bool:
+        return self._held
+
+    def load(self, url: str, *args: Any) -> None:
+        dash = is_dash(url)
+        with self._loading:
+            with self._state:
+                take = dash and not self._held
+            if take and not _DASH_OPEN.acquire(timeout=OPEN_HOLD_S + 1):   # (holders let go within OPEN_HOLD_S)
+                raise RuntimeError("another player is still opening a stream")
+            with self._state:
+                self._held = self._held or take
+                self._waiting += 1              # (counted before loadfile: the previous file finishing opening
+                self._dash = dash               #  now doesn't let go of a hold this load still needs)
+                if self._held:
+                    self._arm()
+            try:
+                self._player.command("loadfile", url, *args)
+            except Exception:
+                with self._state:
+                    self._waiting = max(0, self._waiting - 1)
+                    done = self._waiting == 0 and self._let_go()
+                if done:
+                    _DASH_OPEN.release()
+                raise
+
+    def release(self) -> None:
+        """Let other players open manifests (the player was terminated: nothing of it is opening any more)."""
+        with self._state:
+            done = self._let_go()
+        if done:
+            _DASH_OPEN.release()
+
+    def _let_go(self) -> bool:                  # (with _state held)
+        if not self._held:
+            return False
+        self._held = False
+        self._gen += 1
+        return True
+
+    def _arm(self) -> None:                     # (with _state held)
+        self._gen += 1
+        timer = threading.Timer(OPEN_HOLD_S, self._expire, (self._gen,))
+        timer.daemon = True
+        timer.start()
+
+    def _expire(self, gen: int) -> None:
+        with self._state:
+            done = gen == self._gen and self._let_go()
+        if done:
+            _DASH_OPEN.release()
+
+    def _on_event(self, event: Any) -> None:
+        try:
+            eid = event.event_id.value
+        except Exception:
+            return
+        if eid not in (self._start, self._loaded, self._end):
+            return
+        with self._state:
+            if eid == self._start:              # (the file before it - if any - has finished opening by now)
+                self._waiting = max(0, self._waiting - 1)
+                finished = self._waiting == 0 and not self._dash
+            else:                               # (the end of a file replaced by a newer load doesn't count)
+                finished = self._waiting == 0
+            done = finished and self._let_go()
+        if done:
+            _DASH_OPEN.release()
