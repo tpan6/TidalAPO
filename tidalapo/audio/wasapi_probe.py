@@ -20,6 +20,7 @@ import threading
 import uuid
 from ctypes import POINTER, Structure, byref, c_int, c_long, c_ubyte, c_uint, c_uint16, c_uint32, c_ushort, c_void_p
 from dataclasses import asdict, dataclass, field
+from typing import Callable
 
 PROBE_RATES = (44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000)
 
@@ -49,6 +50,7 @@ HRESULT_NAMES = {
 
 CLSCTX_ALL = 0x17
 E_RENDER = 0
+E_MULTIMEDIA = 1          # (the role mpv asks for)
 DEVICE_STATE_ACTIVE = 0x1
 STGM_READ = 0
 AUDCLNT_SHAREMODE_EXCLUSIVE = 1
@@ -61,6 +63,7 @@ VT_LPWSTR = 31
 # vtable indices (IUnknown occupies 0..2) - from mmdeviceapi.h / audioclient.h / propsys.h
 _RELEASE = 2
 _ENUM_ENUMAUDIOENDPOINTS = 3
+_ENUM_GETDEFAULTAUDIOENDPOINT = 4
 _COLL_GETCOUNT = 3
 _COLL_ITEM = 4
 _DEV_ACTIVATE = 3
@@ -292,26 +295,58 @@ def _probe_device(com: _Com, device: c_void_p, rates: tuple[int, ...]) -> Device
     return caps
 
 
+def _default_in_thread() -> str | None:
+    com = _Com()
+    hr = com.ole32.CoInitializeEx(None, 0) & 0xFFFFFFFF  # COINIT_MULTITHREADED
+    enumerator, device, id_ptr = c_void_p(), c_void_p(), c_void_p()
+    try:
+        _check(com.ole32.CoCreateInstance(byref(make_guid(CLSID_MMDeviceEnumerator)), None, CLSCTX_ALL,
+                                          byref(make_guid(IID_IMMDeviceEnumerator)), byref(enumerator)) & 0xFFFFFFFF,
+               "CoCreateInstance(MMDeviceEnumerator)")
+        if com.call(enumerator, _ENUM_GETDEFAULTAUDIOENDPOINT, (c_int, c_int, POINTER(c_void_p)),
+                    E_RENDER, E_MULTIMEDIA, byref(device)) != S_OK:
+            return None                                  # (no playback device at all)
+        if com.call(device, _DEV_GETID, (POINTER(c_void_p),), byref(id_ptr)) != S_OK or not id_ptr.value:
+            return None
+        endpoint_id = ctypes.wstring_at(id_ptr.value)
+        com.ole32.CoTaskMemFree(id_ptr)
+        return mpv_device_name(endpoint_id)
+    finally:
+        com.release(device)
+        com.release(enumerator)
+        if hr in (S_OK, S_FALSE):
+            com.ole32.CoUninitialize()
+
+
+def default_render_device() -> str | None:
+    """Windows' default playback device ("wasapi/{GUID}"), or None without one. Opens nothing."""
+    return _in_mta_thread(_default_in_thread, 5)  # type: ignore[return-value]
+
+
 def probe_devices(rates: tuple[int, ...] = PROBE_RATES) -> list[DeviceCapabilities]:
     """Probe all active render endpoints. Runs in a private MTA thread."""
+    return _in_mta_thread(lambda: _probe_in_thread(rates), 30)  # type: ignore[return-value]
+
+
+def _in_mta_thread(fn: Callable[[], object], timeout: float) -> object:
     if sys.platform != "win32":
         raise RuntimeError("The WASAPI probe only runs on Windows.")
     box: dict[str, object] = {}
 
     def run() -> None:
         try:
-            box["result"] = _probe_in_thread(rates)
+            box["result"] = fn()
         except BaseException as exc:  # pragma: no cover - Windows only
             box["error"] = exc
 
     t = threading.Thread(target=run, name="wasapi-probe", daemon=True)
     t.start()
-    t.join(timeout=30)
+    t.join(timeout=timeout)
     if "error" in box:
         raise box["error"]  # type: ignore[misc]
     if "result" not in box:
         raise TimeoutError("WASAPI probe timed out")
-    return box["result"]  # type: ignore[return-value]
+    return box["result"]
 
 
 def main() -> int:

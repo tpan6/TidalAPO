@@ -1419,6 +1419,80 @@ def test_eq_for_all_of_windows_through_equalizer_apo(app, tmp_path, monkeypatch)
         pump(app, 0.3)
 
 
+class _LockedFile:
+    """Holds a file open like a program that is saving it: nobody else can read it."""
+
+    def __init__(self, path):
+        import ctypes
+        self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k.CreateFileW.restype = ctypes.c_void_p
+        for _ in range(100):                             # (the app may be reading it right now)
+            self._h = self._k.CreateFileW(str(path), 0xC0000000, 0, None, 3, 0, None)
+            if self._h != ctypes.c_void_p(-1).value:
+                break
+            time.sleep(0.01)
+        with pytest.raises(PermissionError):
+            path.read_bytes()
+
+    def release(self):
+        import ctypes
+        self._k.CloseHandle(ctypes.c_void_p(self._h))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' file locks")
+def test_equalizer_apo_config_that_is_being_saved(app, tmp_path, monkeypatch):
+    """Another program holds config.txt for a moment: that raised an error, and nothing looked at it again."""
+    from tidalapo.eq import system_eq
+
+    guid = "{1c325b8c-8b1f-4677-b782-407c8f4ce97f}"
+    apo = tmp_path / "apo"
+    apo.mkdir()
+    cfg, users = apo / "config.txt", b"Preamp: -3 dB\r\n"
+    cfg.write_bytes(users)
+    monkeypatch.setenv("TIDALAPO_APO_CONFIG_DIR", str(apo))
+    monkeypatch.setattr(system_eq, "apo_devices", lambda: {guid: "Speakers (FiiO K11)"})
+    errors, told = [], []
+    monkeypatch.setattr(sys, "excepthook", lambda *a: errors.append(a[1]))
+    files = {44100: write_rate_set(tmp_path, rates=(44100,), seconds=1.0)[0]}
+    w, c, _ = make_window(app, tmp_path, files, device=f"wasapi/{guid}", exclusive=True)
+    c.message.connect(lambda level, text: told.append(text) if level == "error" else None)
+    there = lambda: cfg.is_file() and system_eq.include_present(apo)  # noqa: E731
+    box = w.system_eq_box
+    try:
+        box.switch.click()
+        assert there() and "Preamp: -3 dB" in box.note.text()
+        cfg.write_bytes(users)                           # rewritten without the line, and still held for a second
+        lock = _LockedFile(cfg)
+        pump(app, 1)
+        c.systemEqChanged.emit()                         # (the settings page looks at it too)
+        assert "Preamp: -3 dB" in box.note.text()
+        lock.release()
+        assert pump(app, 4, there)
+        cfg.unlink()                                     # saved by deleting and writing it again ...
+        pump(app, 0.5)
+        for _ in range(2):                               # ... after which it's still watched
+            cfg.write_bytes(users)
+            assert pump(app, 4, there)
+        lock = _LockedFile(cfg)
+        box.switch.click()                               # switched off meanwhile: done once it is free
+        pump(app, 0.5)
+        lock.release()
+        assert pump(app, 3, lambda: cfg.read_bytes() == users and not (apo / "TidalAPO.txt").exists())
+        assert not errors and not told
+        c.APO_WRITE_TRIES, c.APO_RETRY_MS = 2, (100,)
+        lock = _LockedFile(cfg)
+        box.switch.click()                               # held for long: say so (once) - and still do it later
+        assert pump(app, 3, lambda: told)
+        pump(app, 0.5)
+        assert len(told) == 1 and "config.txt" in told[0] and c.system_eq_error()
+        lock.release()
+        assert pump(app, 3, lambda: there() and not c.system_eq_error())
+        assert not errors and len(told) == 1
+    finally:
+        w.close()
+        pump(app, 0.3)
+
+
 def test_start_with_windows_switch(app, tmp_path):
     from tidalapo import autostart
 

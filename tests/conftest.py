@@ -14,6 +14,7 @@ def _never_touch_the_real_system(tmp_path_factory, monkeypatch):
     entry (Windows Run key / macOS launch agent / Linux autostart file) goes to a scratch place too."""
     monkeypatch.setenv("TIDALAPO_APO_CONFIG_DIR", str(tmp_path_factory.mktemp("no-equalizer-apo")))
     monkeypatch.setattr("tidalapo.eq.system_eq.apo_devices", lambda: {})
+    monkeypatch.setattr("tidalapo.eq.system_eq.default_device_guid", lambda: None)
     scratch = tmp_path_factory.mktemp("autostart")
     monkeypatch.setattr("tidalapo.autostart.RUN_KEY", TEST_KEY + r"\Run")
     monkeypatch.setattr("tidalapo.autostart.APPROVED_KEY", TEST_KEY + r"\Approved")

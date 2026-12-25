@@ -1065,7 +1065,8 @@ class SystemEqBox(QFrame):
         self.note = label("", "infoNote", wrap=True)
         lay.addWidget(self.note)
         self._mac = sys.platform == "darwin"
-        for sig in (c.systemEqChanged, c.deviceEqChanged, c.outputModeChanged):
+        self._others: list[str] = []         # config.txt's other active lines
+        for sig in (c.systemEqChanged, c.deviceEqChanged, c.outputModeChanged, c.exclusiveChanged):
             sig.connect(lambda *_a: self.refresh())
         self.refresh()
 
@@ -1086,8 +1087,9 @@ class SystemEqBox(QFrame):
             text = ("Uses Equalizer APO (free) to EQ every app, not just TidalAPO. Install it and pick your DAC "
                     "in its Configurator, then switch this on.")
         elif not devices:
-            text = ("Equalizer APO is installed but not on any playback device yet: pick your DAC in its "
-                    "Configurator (Equalizer APO's own setup), then switch this on.")
+            text = ("Equalizer APO is installed but doesn't run on any playback device: pick your DAC in its "
+                    "Configurator (Equalizer APO's own setup), and check that \"Audio enhancements\" isn't off for it "
+                    "in Windows' sound settings. Then switch this on.")
         else:
             names = ", ".join(devices.values())
             text = (f"Other apps get each device's EQ too, through Equalizer APO (installed on: {names}) - also "
@@ -1095,11 +1097,20 @@ class SystemEqBox(QFrame):
                     "once: in exclusive mode from TidalAPO, in shared mode from Equalizer APO. Line out: no EQ "
                     "anywhere. TidalAPO only adds one Include line to Equalizer APO's config.txt and keeps its "
                     f"own {system_eq.INCLUDE_FILE} there.")
+            try:
+                self._others = system_eq.other_active_lines(folder)
+            except OSError:                  # (being saved by another program: refreshed again right after)
+                pass
+            others = self._others
+            if (others and not c.settings.system_eq and not c.settings.exclusive and c.eq_active()
+                    and c.play_guid() in devices):
+                notes.append("Equalizer APO has an EQ of its own (" + "; ".join(others[:3])
+                             + (" ..." if len(others) > 3 else "") + "). In shared mode it may be added to this one, so "
+                             "your music is EQ'd twice: turn on exclusive mode, or switch one of the two off.")
             if c.settings.system_eq:
-                if system_eq.device_guid(c.settings.device) not in devices:
+                if c.play_guid() not in devices:
                     notes.append("Equalizer APO isn't installed on the device TidalAPO plays to now, so other apps "
                                  "on it play without this EQ.")
-                others = system_eq.other_active_lines(folder)
                 if others:
                     notes.append("Equalizer APO's config.txt has other active lines too - their EQ adds to this one: "
                                  + "; ".join(others[:3]) + (" ..." if len(others) > 3 else ""))

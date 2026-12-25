@@ -66,6 +66,7 @@ class Controller(QObject):
     favoritesChanged = Signal()
     deviceEqChanged = Signal()            # the current device's EQ settings (mode, bands, filters) changed
     outputModeChanged = Signal(str)       # "phone" | "line" for the current device
+    exclusiveChanged = Signal(bool)       # exclusive mode switched on / off
     libraryChanged = Signal(object)       # (list[FolderRef], list[PlaylistRef])
     modesChanged = Signal(bool, str)      # shuffle, repeat mode ("off" | "all" | "one")
     collectionChanged = Signal(object)    # set[str]: "library", "tracks", "albums", "artists", "playlist:<id>"
@@ -73,6 +74,8 @@ class Controller(QObject):
     systemEqChanged = Signal()            # "Apply to all of Windows" switched, or Equalizer APO's files changed
 
     SYNC_INTERVAL_MS = 120_000
+    APO_RETRY_MS = (300, 300, 500, 1_000, 2_000, 5_000)   # Equalizer APO's config.txt can't be read: look again
+    APO_WRITE_TRIES = 20              # ... when it is to be updated: so often (every 300 ms) before saying so
     SESSION_SAVE_MS = 30_000          # while playing, remember the spot this often (survives a crash)
 
     def __init__(self, ao: str, settings: AppSettings, engine_factory: Callable[[Any], PlaybackEngine],
@@ -132,7 +135,16 @@ class Controller(QObject):
         self._sys_timer.setInterval(300)
         self._sys_timer.timeout.connect(self.write_system_eq)
         self._sys_error = ""
+        self._sys_tries = 0
+        self._covered = False                     # was Equalizer APO applying the EQ when it was last set?
+        self._default_guid: str | None = None     # Windows' default device (when "System default device" is used)
+        self.currentChanged.connect(lambda *_: self._follow_default_device())
         self._apo_watch = None
+        self._apo_folder: Path | None = None
+        self._apo_tries = 0
+        self._apo_timer = QTimer(self)
+        self._apo_timer.setSingleShot(True)
+        self._apo_timer.timeout.connect(self._check_apo_config)
         if not settings.device_eq and settings.eq_preset:   # one-time migration of the old global EQ
             settings.device_eq[settings.device] = DeviceEq(enabled=settings.eq_enabled, mode="preset",
                                                            preset=settings.eq_preset).to_dict()
@@ -712,7 +724,8 @@ class Controller(QObject):
         # In shared mode the audio passes through Windows' audio engine, where Equalizer APO applies this
         # same EQ when "all of Windows" is on: then TidalAPO leaves it out (applied once, never twice).
         # Exclusive mode bypasses Equalizer APO, so there TidalAPO always applies it itself.
-        own = enabled and not (self.system_eq_covers() and not self.settings.exclusive)
+        self._covered = not self.settings.exclusive and self.system_eq_covers()
+        own = enabled and not self._covered
         # (matching follows the EQ you hear - TidalAPO's own, or the same one applied by Equalizer APO)
         self.engine.set_eq(preset, own, self._match_gain(preset if enabled else None))
         self.eqChanged.emit(preset, enabled)
@@ -726,17 +739,46 @@ class Controller(QObject):
             self._apo_devices = system_eq.apo_devices()
         return self._apo_devices
 
+    def play_guid(self, device: str | None = None) -> str | None:
+        """The endpoint GUID *device* (the current one by default) plays on: "System default device" plays on
+        Windows' default one."""
+        device = device or self.settings.device
+        if device != "auto":
+            return system_eq.device_guid(device)
+        if self._default_guid is None:
+            self._default_guid = system_eq.default_device_guid()
+        return self._default_guid
+
+    def _follow_default_device(self) -> None:
+        """With "System default device", Windows' default may have changed since the last song: the EQ follows."""
+        if self.settings.device != "auto" or not self.settings.system_eq:
+            return
+        before, self._default_guid = self._default_guid, None
+        if self.play_guid() != before:
+            self._apply_eq()
+
     def system_eq_covers(self, device: str | None = None) -> bool:
-        """Does Equalizer APO apply this device's EQ to Windows' audio (shared mode, other apps)?"""
-        if not self.settings.system_eq or system_eq.config_dir() is None:
+        """Does Equalizer APO apply this device's EQ to Windows' audio (shared mode, other apps)? Only if it is
+        really there: when its files couldn't be written, TidalAPO keeps applying the EQ itself."""
+        folder = system_eq.config_dir() if self.settings.system_eq else None
+        guid = self.play_guid(device) if folder is not None else None
+        if guid is None or guid not in self.apo_devices():
             return False
-        return system_eq.device_guid(device or self.settings.device) in self.apo_devices()
+        try:
+            return system_eq.in_place(folder, guid)
+        except OSError:                           # (being saved by another program: as it was)
+            return self._covered
 
     def set_system_eq(self, on: bool) -> None:
         self.settings.system_eq = bool(on)
+        self._default_guid = None
         self.apo_devices(refresh=True)
-        self._apply_eq()
-        self.write_system_eq()
+        if on:                                    # (never without an EQ in between: its preamp would be missing)
+            self.write_system_eq()
+            self._apply_eq()
+        else:
+            self._apply_eq()
+            self.write_system_eq()
         self.systemEqChanged.emit()
 
     def system_eq_error(self) -> str:
@@ -744,6 +786,8 @@ class Controller(QObject):
 
     def _device_key(self, guid: str) -> str:
         """The device id TidalAPO uses for an Equalizer APO device (its settings may spell it differently)."""
+        if self.settings.device == "auto" and guid == self.play_guid():
+            return "auto"
         for key in [self.settings.device, *self.settings.device_eq, *self.settings.output_mode]:
             if system_eq.device_guid(key) == guid:
                 return key
@@ -780,7 +824,7 @@ class Controller(QObject):
         try:
             if not self.settings.system_eq:
                 system_eq.uninstall(folder)
-                self._sys_error = ""
+                self._sys_error, self._sys_tries = "", 0
                 return
             sections = []
             for guid, name in sorted(self.apo_devices().items()):
@@ -788,30 +832,54 @@ class Controller(QObject):
                 sections.append(system_eq.Section(guid, f"{name} - {what}", preset))
             if system_eq.install(folder, system_eq.render(sections)):
                 log.info("Equalizer APO: TidalAPO.txt updated (%d device(s))", len(sections))
-            self._sys_error = ""
+            self._sys_error, self._sys_tries = "", 0
+            self._apo_tries = 0                   # (it can be read again: the next hiccup is looked at soon)
         except OSError as exc:
+            if isinstance(exc, system_eq.ConfigBusy):      # another program is saving it: over in a moment
+                self._sys_tries += 1
+                if self._sys_tries < self.APO_WRITE_TRIES:
+                    self._sys_timer.start()
+                    return
+                self._sys_tries = 0
+                self._apo_timer.start(self.APO_RETRY_MS[-1])       # (done as soon as it can be read again)
             msg = f"Could not update Equalizer APO's config ({folder}): {exc}"
             if msg != self._sys_error:
                 self.message.emit("error", msg)
             self._sys_error = msg
+        if not self.settings.exclusive and self.system_eq_covers() != self._covered:
+            self._apply_eq()                      # Equalizer APO has the EQ now (or no longer): applied once
         self.systemEqChanged.emit()
 
     def _watch_apo_config(self) -> None:
         """Peace or Equalizer APO's editor may rewrite config.txt: put TidalAPO's line back when it goes."""
-        folder = system_eq.config_dir()
-        if folder is None:
+        self._apo_folder = system_eq.config_dir()
+        if self._apo_folder is None:
             return
         from PySide6.QtCore import QFileSystemWatcher
 
-        self._apo_watch = QFileSystemWatcher([str(folder / "config.txt")], self)
+        self._apo_watch = QFileSystemWatcher([str(self._apo_folder / "config.txt")], self)
+        self._apo_watch.fileChanged.connect(lambda _path: self._check_apo_config())
 
-        def changed(path: str) -> None:
-            if path not in self._apo_watch.files():           # (replaced, not edited: watch the new file)
-                self._apo_watch.addPath(path)
-            if self.settings.system_eq and not system_eq.include_present(folder):
-                self._sys_timer.start()
-            self.systemEqChanged.emit()
-        self._apo_watch.fileChanged.connect(changed)
+    def _check_apo_config(self) -> None:
+        """config.txt changed. While the other program is still saving it, it can be locked or missing for a
+        moment: look again soon, or the line would stay gone."""
+        self._apo_timer.stop()
+        if self._apo_watch is None or not self._apo_folder.is_dir():         # (Equalizer APO was uninstalled)
+            return
+        path = self._apo_folder / "config.txt"
+        try:
+            present = system_eq.include_present(self._apo_folder)
+        except OSError as exc:
+            log.debug("Equalizer APO's config.txt can't be read just now: %s", redact(exc))
+            self._apo_timer.start(self.APO_RETRY_MS[min(self._apo_tries, len(self.APO_RETRY_MS) - 1)])
+            self._apo_tries += 1
+            return
+        self._apo_tries = 0
+        if str(path) not in self._apo_watch.files():          # (replaced, not edited: watch the new file)
+            self._apo_watch.addPath(str(path))
+        if (self.settings.system_eq and not present) or self._sys_error:
+            self._sys_timer.start()               # (writes it, and checks who applies the EQ)
+        self.systemEqChanged.emit()
 
     # ------------------------------------------------ loudness matching
     @staticmethod
@@ -1140,6 +1208,8 @@ class Controller(QObject):
         exclusive_changed = exclusive is not None and bool(exclusive) != s.exclusive
         if exclusive is not None:
             s.exclusive = bool(exclusive)
+        if device_changed or exclusive_changed:
+            self._apo_devices = self._default_guid = None        # (look again: Windows' sound settings may differ now)
         if allow_resampling is not None:
             s.allow_resampling = bool(allow_resampling)
         self.engine.apply_output_settings(self.output_settings())
@@ -1150,6 +1220,8 @@ class Controller(QObject):
             self.outputModeChanged.emit(self.output_mode())
         elif exclusive_changed:          # shared mode: Equalizer APO may take over the EQ (or hand it back)
             self._apply_eq()
+        if exclusive_changed:
+            self.exclusiveChanged.emit(s.exclusive)
         st = self.last_status
         if st and (st.loaded or st.needs_reload) and self.queue.current() is not None:
             self.reload_current(autoplay=playing)
@@ -1285,6 +1357,11 @@ class Controller(QObject):
     # --------------------------------------------------------------- shutdown
     def shutdown(self) -> None:
         self._sync_timer.stop()
+        if self._sys_timer.isActive():            # an EQ change of the last moment: Equalizer APO gets it too
+            self.write_system_eq()
+        self._sys_timer.stop()
+        self._apo_timer.stop()
+        self._apo_watch = None                    # (nothing is written any more from here on)
         self._session_timer.stop()
         self.save_session()                    # what was playing, the queue and the spot -> next launch
         try:

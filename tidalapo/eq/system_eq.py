@@ -8,7 +8,10 @@ config folder, ``TidalAPO.txt``, in step with the EQ each device plays with, and
     # TidalAPO: the EQ you pick in TidalAPO, for all of Windows (turn it off in TidalAPO's Equalizer page)
     Include: TidalAPO.txt
 
-That is all TidalAPO changes in Equalizer APO: the user's own lines in config.txt stay as they are, and
+The line goes to the end of config.txt - or to the top when the user's lines select a device or channels
+(``Device:``, ``Channel:`` ...): Equalizer APO would skip it below those, or use it for one channel only.
+
+That is all TidalAPO changes in Equalizer APO: the user's own lines in config.txt stay byte for byte, and
 nothing else is touched (devices are added to Equalizer APO in its own Configurator). Because Equalizer APO
 reads the file itself, the EQ works from the moment Windows starts, with TidalAPO closed.
 
@@ -31,10 +34,15 @@ from .model import EqPreset
 
 log = logging.getLogger(__name__)
 
-APO_CLSID = "EACD2258-FCAC-4FF4-B36D-419E924A6D79"     # Equalizer APO's audio processing object
+#: Equalizer APO's audio processing objects: pre-mix and post-mix (a device can have just one of them).
+APO_CLSIDS = ("eacd2258-fcac-4ff4-b36d-419e924a6d79", "ec1cc9ce-faed-4822-828a-82a81a6f018f")
+_NO_ENHANCEMENTS = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"      # 1: "Audio enhancements: Off" in Windows
 INCLUDE_FILE = "TidalAPO.txt"
 INCLUDE_LINE = f"Include: {INCLUDE_FILE}"
 COMMENT_LINE = "# TidalAPO: the EQ you pick in TidalAPO, for all of Windows (turn it off in TidalAPO's Equalizer page)"
+#: Commands that hold for the lines below them (until the next one).
+_SELECTS = (b"device", b"channel", b"stage", b"if", b"elseif", b"else")
+_BOM = b"\xef\xbb\xbf"
 _RENDER_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
 _NAME_PROP = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"            # PKEY_Device_DeviceDesc ("Speakers")
 _IFACE_PROP = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"           # PKEY_DeviceInterface_FriendlyName
@@ -79,8 +87,21 @@ def device_guid(device: str | None) -> str | None:
     return g if len(g) == 38 else None
 
 
+def default_device_guid() -> str | None:
+    """The endpoint GUID of Windows' default playback device ("System default device" plays there), or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        from tidalapo.audio.wasapi_probe import default_render_device
+
+        return device_guid(default_render_device())
+    except Exception:
+        log.debug("could not ask for the default audio device", exc_info=True)
+        return None
+
+
 def apo_devices() -> dict[str, str]:
-    """Playback devices Equalizer APO is installed on: {GUID: name}. Read-only (registry)."""
+    """Playback devices Equalizer APO runs on: {GUID: name}. Read-only (registry)."""
     if sys.platform != "win32":
         return {}
     found: dict[str, str] = {}
@@ -103,17 +124,20 @@ def apo_devices() -> dict[str, str]:
 
 
 def _has_apo(winreg, root, guid: str) -> bool:
+    """Is Equalizer APO on this device - and not switched off with its "Audio enhancements" in Windows?"""
+    found = False
     try:
         with winreg.OpenKey(root, guid + r"\FxProperties") as fx:
             j = 0
             while True:
                 try:
-                    _name, value, _kind = winreg.EnumValue(fx, j)
+                    name, value, _kind = winreg.EnumValue(fx, j)
                 except OSError:
-                    return False
+                    return found
                 j += 1
-                if APO_CLSID.lower() in str(value).lower():
-                    return True
+                if name.lower() == _NO_ENHANCEMENTS and value == 1:
+                    return False
+                found = found or any(clsid in str(value).lower() for clsid in APO_CLSIDS)
     except OSError:
         return False
 
@@ -148,18 +172,23 @@ def render(sections: list[Section]) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
-def _read(path: Path) -> tuple[str, str, bool]:
-    """(text with \\n newlines, original newline, had a UTF-8 BOM)."""
-    raw = path.read_bytes()
-    bom = raw.startswith(b"\xef\xbb\xbf")
-    if bom:
-        raw = raw[3:]
+class ConfigBusy(PermissionError):
+    """Another program has the file open just now (Peace or Equalizer APO's editor saving it): try again shortly."""
+
+
+def _read_bytes(path: Path) -> bytes:
     try:
-        text = raw.decode("utf-8")
+        return path.read_bytes()
+    except PermissionError as exc:
+        raise ConfigBusy(exc.errno, exc.strerror, str(path)) from exc
+
+
+def _decode(line: bytes) -> str:
+    """One config.txt line, read like Equalizer APO does: UTF-8, else Windows' own encoding."""
+    try:
+        return line.decode("utf-8")
     except UnicodeDecodeError:
-        text = raw.decode("mbcs" if sys.platform == "win32" else "latin-1")
-    newline = "\r\n" if "\r\n" in text or "\n" not in text else "\n"
-    return text.replace("\r\n", "\n"), newline, bom
+        return line.decode("mbcs" if sys.platform == "win32" else "latin-1", "replace")
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -188,21 +217,58 @@ def _write_atomic(path: Path, data: bytes) -> None:
         raise
 
 
-def _is_ours(line: str) -> bool:
-    s = line.strip()
-    return s.lower() == INCLUDE_LINE.lower() or s == COMMENT_LINE
+# config.txt is edited as bytes: the user's lines may mix encodings and line endings, and stay exactly as they are.
+# (Equalizer APO doesn't know byte order marks: a first line that has one is no command to it, so it stays first.)
+def _lines(raw: bytes) -> list[bytes]:
+    return raw.splitlines(keepends=True)
+
+
+def _is_include(line: bytes) -> bool:
+    return line.strip().lower() == INCLUDE_LINE.lower().encode()
+
+
+def _is_ours(line: bytes) -> bool:
+    return _is_include(line) or line.strip() == COMMENT_LINE.encode()
+
+
+def _selects(line: bytes) -> bool:
+    key, colon, _value = line.partition(b":")
+    return bool(colon) and key.strip().lower() in _SELECTS
+
+
+def _with_include(raw: bytes) -> bytes:
+    """config.txt with TidalAPO's line where Equalizer APO reads it for every device and channel."""
+    lines = _lines(raw)
+    at = next((i for i, line in enumerate(lines) if _is_include(line)), len(lines))
+    selected = any(_selects(line) for line in lines[:at])
+    if at < len(lines) and not selected:
+        return raw
+    newline = b"\r\n" if b"\r\n" in raw or b"\n" not in raw else b"\n"
+    ours = COMMENT_LINE.encode() + newline + INCLUDE_LINE.encode() + newline
+    if selected:
+        users = [line for line in lines if not _is_ours(line)]
+        top = 1 if raw.startswith(_BOM) else 0
+        return b"".join(users[:top]) + ours + b"".join(users[top:])
+    return raw + (newline if raw and not raw.endswith((b"\n", b"\r")) else b"") + ours
 
 
 def include_present(folder: Path) -> bool:
-    text, _nl, _bom = _read(folder / "config.txt")
-    return any(line.strip().lower() == INCLUDE_LINE.lower() for line in text.split("\n"))
+    """Is TidalAPO's line in config.txt - and where Equalizer APO uses it for every device and channel?"""
+    raw = _read_bytes(folder / "config.txt")
+    return _with_include(raw) == raw
+
+
+def in_place(folder: Path, guid: str | None) -> bool:
+    """Does Equalizer APO have TidalAPO's EQ for this device now? (What it reads, not what was meant to be written.)"""
+    target = folder / INCLUDE_FILE
+    return bool(guid) and target.is_file() and f"Device: {guid}".encode() in _read_bytes(target).splitlines() \
+        and include_present(folder)
 
 
 def other_active_lines(folder: Path) -> list[str]:
     """config.txt lines that are not comments and not TidalAPO's: their EQ adds to TidalAPO's."""
-    text, _nl, _bom = _read(folder / "config.txt")
-    return [line.strip() for line in text.split("\n")
-            if line.strip() and not line.strip().startswith("#") and not _is_ours(line)]
+    return [_decode(line).strip() for line in _lines(_read_bytes(folder / "config.txt"))
+            if line.strip() and not line.strip().startswith((b"#", _BOM)) and not _is_ours(line)]
 
 
 def install(folder: Path, text: str) -> bool:
@@ -210,16 +276,14 @@ def install(folder: Path, text: str) -> bool:
     changed = False
     target = folder / INCLUDE_FILE
     data = text.encode("utf-8")
-    if not target.is_file() or target.read_bytes() != data:
+    if not target.is_file() or _read_bytes(target) != data:
         _write_atomic(target, data)
         changed = True
     cfg = folder / "config.txt"
-    body, nl, bom = _read(cfg)
-    if not any(line.strip().lower() == INCLUDE_LINE.lower() for line in body.split("\n")):
-        if body and not body.endswith("\n"):
-            body += "\n"
-        body += f"{COMMENT_LINE}\n{INCLUDE_LINE}\n"
-        _write_atomic(cfg, (b"\xef\xbb\xbf" if bom else b"") + body.replace("\n", nl).encode("utf-8"))
+    raw = _read_bytes(cfg)
+    new = _with_include(raw)
+    if new != raw:
+        _write_atomic(cfg, new)
         changed = True
     return changed
 
@@ -229,11 +293,10 @@ def uninstall(folder: Path) -> bool:
     changed = False
     cfg = folder / "config.txt"
     if cfg.is_file():
-        body, nl, bom = _read(cfg)
-        lines = body.split("\n")
-        kept = [line for line in lines if not _is_ours(line)]
-        if kept != lines:
-            _write_atomic(cfg, (b"\xef\xbb\xbf" if bom else b"") + "\n".join(kept).replace("\n", nl).encode("utf-8"))
+        raw = _read_bytes(cfg)
+        kept = b"".join(line for line in _lines(raw) if not _is_ours(line))
+        if kept != raw:
+            _write_atomic(cfg, kept)
             changed = True
     target = folder / INCLUDE_FILE
     if target.exists():
