@@ -46,7 +46,7 @@ HIDDEN = [
 ]
 EXCLUDES = ["tkinter", "numpy", "pytest", "IPython", "matplotlib"]
 # The docs' text files (the README's screenshots stay out of the app).
-DATAS = [(str(ROOT / "README.md"), "."), (str(ROOT / "LICENSE"), ".")] + [
+DATAS = [(str(ROOT / "README.md"), "."), (str(ROOT / "LICENSE"), "."), (str(ROOT / "NOTICE"), ".")] + [
     (str(f), "docs") for f in sorted((ROOT / "docs").glob("*.md"))]
 ICNS = ROOT / "packaging" / "tidalapo.icns"
 

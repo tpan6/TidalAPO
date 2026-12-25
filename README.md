@@ -5,6 +5,11 @@ A free, open-source hi-fi player for **TIDAL** and your own music files, for **W
 applies your Equalizer APO-style EQ inside the player, so your EQ keeps working in exclusive mode, where Equalizer
 APO can't reach.
 
+> [!WARNING]
+> **TidalAPO is unofficial, so use it at your own risk.** It isn't made or endorsed by TIDAL, and it signs in
+> through TIDAL's private API. That may go against TIDAL's terms, and TIDAL could suspend or close your account.
+> You need your own paid TIDAL subscription. Playing local files doesn't need a TIDAL account.
+
 ![An album page while a hi-res song plays](docs/screenshots/album.png)
 
 ## Features
@@ -102,6 +107,16 @@ APO can't reach.
 
 ## Install
 
+### Get the code
+
+On this project's GitHub page, choose *Code › Download ZIP* and unzip it. Or use Git:
+
+```
+git clone https://github.com/tpan6/TidalAPO.git
+```
+
+Then open PowerShell (Windows) or Terminal (Mac) in the new folder. Run all the commands below from there.
+
 ### Windows 11
 
 Run from source in PowerShell. You need Python 3.12 (64-bit).
@@ -162,9 +177,9 @@ automatically with every change, but it hasn't yet been tried on a real Mac with
 
 ## Good to know
 
-- **Unofficial TIDAL access.** tidalapi uses TIDAL's private API. It isn't endorsed by TIDAL and could stop
-  working at any time. It doesn't bypass your subscription, and TidalAPO never bypasses DRM: encrypted streams
-  are refused.
+- **Unofficial TIDAL access.** tidalapi uses TIDAL's private API. It isn't endorsed by TIDAL, could stop
+  working at any time, and may put your account at risk (see the warning at the top). It doesn't bypass your
+  subscription, and TidalAPO never bypasses DRM: encrypted streams are refused.
 - **Equalizer APO in shared mode.** Exclusive mode bypasses Equalizer APO. In shared mode, sound passes through
   the Windows mixer, so if Equalizer APO has its own EQ on that device, your music is EQ'd twice. TidalAPO's
   system-wide EQ option avoids this by handing its EQ to Equalizer APO instead of applying it a second time.
@@ -172,4 +187,4 @@ automatically with every change, but it hasn't yet been tried on a real Mac with
   `~/Library/Application Support/TidalAPO` on macOS. Logs leave out tokens and signed stream addresses.
 - **More detail:** [EQ compatibility](docs/EQ_COMPATIBILITY.md) and [TIDAL integration](docs/TIDAL_INTEGRATION.md).
 
-License: GPL-3.0-or-later (see [LICENSE](LICENSE)).
+License: GPL-3.0-or-later (see [LICENSE](LICENSE)). Credits and third-party licenses are in [NOTICE](NOTICE).
